@@ -1,0 +1,8 @@
+.env
+data/
+previews/
+__pycache__/
+*.pyc
+*.zip
+bot.log
+.watchdog.lock
