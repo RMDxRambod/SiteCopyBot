@@ -58,6 +58,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import contextvars
 import threading
 import time
 import urllib.error
@@ -71,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.1"
+VERSION = "4.5.2"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -228,6 +229,11 @@ class Config:
     # http://[user:pass@]host:port. Lets copies go through a config/
     # VPN endpoint when the origin blocks the host IP.
     proxy_url: str = ""
+    # v4.5.2: auto free-proxy pool. "on-block" (default) = only when the
+    # origin refuses/blocks the host IP; "always" (AUTO_PROXY=1) = find a
+    # working free proxy before copying; "off" (AUTO_PROXY=0) = never.
+    # Manual PROXY_URL always wins. Never used with login cookies/auth.
+    auto_proxy: str = "on-block"
 
     def __post_init__(self):
         if not self.admin_user_ids and self.allowed_user_ids:
@@ -311,6 +317,7 @@ class Config:
             download_ttl_hours=max(0.1, _env_float("DOWNLOAD_TTL_HOURS", 24.0)),
             monitor_interval_hours=max(0.25, _env_float("MONITOR_INTERVAL_HOURS", 6.0)),
             proxy_url=os.environ.get("PROXY_URL", "").strip(),
+            auto_proxy=parse_auto_proxy_mode(os.environ.get("AUTO_PROXY", "")),
         )
 
     def preview_url(self, token: str) -> str:
@@ -539,7 +546,7 @@ class ProxyConfig:
     def curl_url(self) -> str:
         # socks5h = resolve the target hostname at the proxy (remote DNS),
         # matching the stdlib SOCKS5 path which sends the domain name.
-        scheme = "socks5h" if self.scheme == "socks5" else "http"
+        scheme = {"socks5": "socks5h", "socks4": "socks4a"}.get(self.scheme, "http")
         auth = ""
         if self.username:
             auth = urllib.parse.quote(self.username, safe="")
@@ -564,9 +571,9 @@ def parse_proxy_url(raw: str) -> ProxyConfig | None:
     scheme = parsed.scheme.lower()
     if scheme in ("socks5h", "socks"):
         scheme = "socks5"
-    if scheme not in ("socks5", "http"):
+    if scheme not in ("socks5", "socks4", "http"):
         raise MirrorError(
-            "PROXY_URL معتبر نیست؛ فقط socks5:// یا http:// قبول می‌شود.")
+            "PROXY_URL معتبر نیست؛ فقط socks5:// یا socks4:// یا http:// قبول می‌شود.")
     host = parsed.hostname or ""
     try:
         port = parsed.port
@@ -583,35 +590,266 @@ def parse_proxy_url(raw: str) -> ProxyConfig | None:
 
 _PROXY: ProxyConfig | None = None
 _PROXY_SET = False   # distinguishes "not configured yet" from "off"
+_AUTO_PROXY_MODE = "on-block"
+_AUTO_PROXY_CURRENT: ProxyConfig | None = None
+_AUTO_PROXY_POOL: list[ProxyConfig] = []
+_AUTO_PROXY_TARGET = ""
+_AUTO_PROXY_LOCK = threading.Lock()
+_AUTO_PROXY_CACHE: dict[str, tuple[float, list[ProxyConfig]]] = {}
+# When set (credentialed request), auto free proxies are bypassed: login
+# cookies / Authorization must NEVER travel through an untrusted proxy.
+_BYPASS_AUTO_PROXY = contextvars.ContextVar("bypass_auto_proxy", default=False)
+
+# User-supplied seed proxies (public free list) — tested first.
+_AUTO_PROXY_SEEDS = (
+    "socks5://176.36.238.210:1080", "socks5://109.185.124.55:1080",
+    "socks5://85.113.33.248:1080", "socks5://78.83.157.168:1080",
+    "socks5://37.53.66.116:1080", "socks5://94.183.150.152:1080",
+    "socks5://216.144.231.167:10808", "socks5://37.18.73.60:5566",
+    "socks5://82.152.132.170:40000", "http://20.98.234.24:8080",
+)
+_AUTO_PROXY_LIST_URLS = (
+    "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/protocols/socks5/data.txt",
+    "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/socks5.txt",
+    "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/socks4.txt",
+)
+_AUTO_PROXY_CACHE_TTL = 1800.0
+_AUTO_PROXY_TEST_BUDGET_SEC = 60.0
+
+
+def parse_auto_proxy_mode(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if value in ("1", "true", "yes", "always", "on"):
+        return "always"
+    if value in ("0", "false", "no", "off", "never"):
+        return "off"
+    return "on-block"
+
+
+def set_auto_proxy_mode(mode: str) -> str:
+    global _AUTO_PROXY_MODE
+    _AUTO_PROXY_MODE = parse_auto_proxy_mode(mode)
+    return _AUTO_PROXY_MODE
 
 
 def set_proxy_url(raw: str) -> ProxyConfig | None:
-    """Set/clear the site-fetch proxy (from Config/.env at startup)."""
-    global _PROXY, _PROXY_SET
+    """Set/clear the manual site-fetch proxy (from Config/.env)."""
+    global _PROXY, _PROXY_SET, _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL
     _PROXY = parse_proxy_url(raw)
     _PROXY_SET = True
+    with _AUTO_PROXY_LOCK:
+        _AUTO_PROXY_CURRENT = None
+        _AUTO_PROXY_POOL = []
     return _PROXY
 
 
-def get_proxy() -> ProxyConfig | None:
+def get_manual_proxy() -> ProxyConfig | None:
     global _PROXY, _PROXY_SET
     if not _PROXY_SET:
         _PROXY = parse_proxy_url(os.environ.get("PROXY_URL", ""))
         _PROXY_SET = True
+        set_auto_proxy_mode(os.environ.get("AUTO_PROXY", ""))
     return _PROXY
 
 
+def get_proxy() -> ProxyConfig | None:
+    manual = get_manual_proxy()
+    if manual is not None:
+        return manual
+    if _BYPASS_AUTO_PROXY.get():
+        return None
+    with _AUTO_PROXY_LOCK:
+        return _AUTO_PROXY_CURRENT
+
+
+def auto_proxy_active() -> bool:
+    return get_manual_proxy() is None and get_proxy() is not None
+
+
 def proxy_status_fa() -> str:
-    proxy = get_proxy()
-    if proxy is None:
-        return ("🧦 پراکسی: خاموشه\n"
-                "اگه سایت آی‌پی هاست رو بلاک کرد، تو فایل .env روی هاست "
-                "این رو بذار و ربات رو ری‌استارت کن:\n"
-                "PROXY_URL=socks5://127.0.0.1:1080\n"
-                "(یا http://user:pass@host:port — رمز رو هیچ‌وقت تو چت نفرست)")
-    return (f"🧦 پراکسی: روشنه ✅\n{proxy.masked}\n"
-            "همه دانلودهای سایت از این مسیر می‌رن (تلگرام نه). "
-            "تغییرش فقط از .env روی هاست + ری‌استارت.")
+    manual = get_manual_proxy()
+    mode_fa = {"always": "همیشه", "off": "خاموش",
+               "on-block": "فقط وقتی سایت بلاک کنه"}[_AUTO_PROXY_MODE]
+    if manual is not None:
+        return (f"🧦 پراکسی دستی: روشنه ✅\n{manual.masked}\n"
+                "همه دانلودهای سایت از این مسیر می‌رن (تلگرام نه). "
+                "تغییرش فقط از .env روی هاست + ری‌استارت.")
+    with _AUTO_PROXY_LOCK:
+        current = _AUTO_PROXY_CURRENT
+        pool = len(_AUTO_PROXY_POOL)
+    lines = [f"🧦 پراکسی دستی: خاموشه | پراکسی خودکار رایگان: {mode_fa}"]
+    if current is not None:
+        lines.append(f"پراکسی فعلی: {current.masked} (استخر: {pool} تا سالم)")
+    else:
+        lines.append("اگه سایت آی‌پی هاست رو بلاک کنه، ربات خودش از "
+                     "لیست‌های عمومی پروکسی SOCKS5/SOCKS4/HTTP سالم پیدا "
+                     "می‌کنه و از اون مسیر کپی می‌زنه.")
+    lines.append("با کوکی لاگین/رمز هیچ‌وقت از پروکسی رایگان رد نمی‌شه. "
+                 "تنظیم: AUTO_PROXY=1 همیشه، AUTO_PROXY=0 خاموش، "
+                 "خالی = فقط هنگام بلاک.")
+    return "\n".join(lines)
+
+
+def _parse_proxy_candidates(text: str, scheme: str = "socks5") -> list[ProxyConfig]:
+    out: list[ProxyConfig] = []
+    seen: set[tuple] = set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        candidate = line if "://" in line else f"{scheme}://{line}"
+        try:
+            cfg = parse_proxy_url(candidate)
+        except Exception:
+            continue
+        if cfg is None:
+            continue
+        key = (cfg.scheme, cfg.host, cfg.port)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(cfg)
+    return out
+
+
+def _fetch_proxy_list(url: str, timeout: float = 10.0) -> str:
+    """Fetch a public proxy list DIRECTLY (never via a proxy)."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read(2_000_000).decode("utf-8", "ignore")
+
+
+def _test_proxy_candidate(cfg: ProxyConfig, target_host: str,
+                          target_port: int, timeout: float = 6.0) -> float | None:
+    """SOCKS/HTTP CONNECT to target + TLS verify (https). Seconds or None."""
+    started = time.time()
+    sock = None
+    try:
+        sock = socket.create_connection((cfg.host, cfg.port), timeout=timeout)
+        sock.settimeout(timeout)
+        if cfg.scheme == "socks5":
+            _socks5_connect(sock, cfg, target_host, target_port)
+        elif cfg.scheme == "socks4":
+            _socks4_connect(sock, cfg, target_host, target_port)
+        else:
+            _http_connect(sock, cfg, target_host, target_port)
+        if target_port == 443:
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=target_host)
+        return time.time() - started
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def find_auto_proxies(target_host: str, target_port: int = 443,
+                      progress=None, budget_sec: float | None = None,
+                      list_fetcher=None, tester=None) -> list[ProxyConfig]:
+    """Seeds first, then public lists; parallel-test vs target, fastest first."""
+    budget = _AUTO_PROXY_TEST_BUDGET_SEC if budget_sec is None else budget_sec
+    deadline = time.time() + budget
+    with _AUTO_PROXY_LOCK:
+        cached = _AUTO_PROXY_CACHE.get(target_host)
+    if cached and time.time() - cached[0] < _AUTO_PROXY_CACHE_TTL and cached[1]:
+        return list(cached[1])
+    if progress:
+        try:
+            progress()
+        except Exception:
+            pass
+    candidates: list[ProxyConfig] = []
+    seen: set[tuple] = set()
+    def add(items):
+        for cfg in items:
+            key = (cfg.scheme, cfg.host, cfg.port)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(cfg)
+    add(_parse_proxy_candidates("\n".join(_AUTO_PROXY_SEEDS)))
+    fetch_list = list_fetcher or _fetch_proxy_list
+    for url in _AUTO_PROXY_LIST_URLS:
+        if time.time() >= deadline:
+            break
+        scheme = "socks4" if "socks4" in url else "socks5"
+        try:
+            add(_parse_proxy_candidates(fetch_list(url), scheme))
+        except Exception:
+            continue
+    candidates = candidates[:120]
+    test = tester or _test_proxy_candidate
+    working: list[tuple[float, ProxyConfig]] = []
+    if candidates:
+        pool = ThreadPoolExecutor(max_workers=20,
+                                  thread_name_prefix="sitecopy-proxy")
+        try:
+            futures = {pool.submit(test, cfg, target_host, target_port): cfg
+                       for cfg in candidates}
+            remaining = max(0.1, deadline - time.time())
+            done, _pending = wait(futures, timeout=remaining)
+            for fut in done:
+                try:
+                    elapsed = fut.result()
+                except Exception:
+                    elapsed = None
+                if elapsed is not None:
+                    working.append((elapsed, futures[fut]))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    working.sort(key=lambda item: item[0])
+    result = [cfg for _elapsed, cfg in working]
+    if result:
+        with _AUTO_PROXY_LOCK:
+            _AUTO_PROXY_CACHE[target_host] = (time.time(), list(result))
+    return result
+
+
+def activate_auto_proxy(target_host: str, target_port: int = 443,
+                        progress=None, finder=None) -> ProxyConfig | None:
+    """Find + install a working free proxy. None if manual/off/none found."""
+    global _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL, _AUTO_PROXY_TARGET
+    if get_manual_proxy() is not None or _AUTO_PROXY_MODE == "off":
+        return None
+    found = (finder or find_auto_proxies)(target_host, target_port,
+                                          progress=progress)
+    if not found:
+        return None
+    with _AUTO_PROXY_LOCK:
+        _AUTO_PROXY_POOL = list(found)
+        _AUTO_PROXY_CURRENT = found[0]
+        _AUTO_PROXY_TARGET = target_host
+    return found[0]
+
+
+def rotate_auto_proxy() -> ProxyConfig | None:
+    """Drop current auto proxy, switch to next cached one (or re-find)."""
+    global _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL
+    with _AUTO_PROXY_LOCK:
+        current, pool, target = _AUTO_PROXY_CURRENT, list(_AUTO_PROXY_POOL), _AUTO_PROXY_TARGET
+    if current is None:
+        return None
+    rest = [c for c in pool if c.identity != current.identity]
+    if not rest and target:
+        with _AUTO_PROXY_LOCK:
+            _AUTO_PROXY_CACHE.pop(target, None)
+        return activate_auto_proxy(target)
+    with _AUTO_PROXY_LOCK:
+        _AUTO_PROXY_POOL = rest
+        _AUTO_PROXY_CURRENT = rest[0] if rest else None
+    return _AUTO_PROXY_CURRENT
+
+
+def clear_auto_proxy() -> None:
+    global _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL, _AUTO_PROXY_TARGET
+    with _AUTO_PROXY_LOCK:
+        _AUTO_PROXY_CURRENT = None
+        _AUTO_PROXY_POOL = []
+        _AUTO_PROXY_TARGET = ""
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -666,6 +904,27 @@ def _socks5_connect(sock: socket.socket, proxy: ProxyConfig,
     _recv_exact(sock, 2)  # bound port
 
 
+def _socks4_connect(sock: socket.socket, proxy: ProxyConfig,
+                    host: str, port: int) -> None:
+    """SOCKS4a: CONNECT with domain name appended (remote DNS)."""
+    user = (proxy.username or "").encode()[:64]
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.version == 4:
+            request = b"\x04\x01" + port.to_bytes(2, "big") + ip.packed + user + b"\x00"
+        else:
+            raise ValueError
+    except ValueError:
+        # SOCKS4a marker IP 0.0.0.1 + hostname after the userid.
+        request = (b"\x04\x01" + port.to_bytes(2, "big")
+                   + b"\x00\x00\x00\x01" + user + b"\x00"
+                   + host.encode("idna") + b"\x00")
+    sock.sendall(request)
+    reply = _recv_exact(sock, 8)
+    if reply[1] != 0x5A:
+        raise MirrorError(f"پراکسی SOCKS4 اتصال به سایت رو رد کرد (کد {reply[1]}).")
+
+
 def _http_connect(sock: socket.socket, proxy: ProxyConfig,
                   host: str, port: int) -> None:
     target = f"{host}:{port}"
@@ -707,6 +966,8 @@ def _proxy_connect_socket(host: str, port: int,
         sock.settimeout(timeout)
         if proxy.scheme == "socks5":
             _socks5_connect(sock, proxy, host, port)
+        elif proxy.scheme == "socks4":
+            _socks4_connect(sock, proxy, host, port)
         else:
             _http_connect(sock, proxy, host, port)
     except BaseException:
@@ -1241,34 +1502,47 @@ def _is_retryable_asset_error(exc: BaseException) -> bool:
 
 def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
               auth_header: str = "") -> FetchResult:
-    """fetch with short retry/backoff on rate-limit (429), transient 5xx
-    and connection resets. v4.4.7: only 3 in-worker attempts with fast
-    stall abort; the asset scheduler then rotates the file back into
-    the queue and retries it until it lands (no give-up cap), so a
-    hung file never holds a download slot hostage."""
+    """fetch with short retry/backoff. Credentialed requests bypass auto
+    free proxies. On refusal/congestion mid-copy, rotate the auto proxy
+    (or activate the pool when direct is blocked)."""
     import random
-    last: BaseException | None = None
-    for attempt in range(3):
-        try:
-            return _fetch_url_once(url, max_bytes, cookie_header, auth_header)
-        except MirrorError as exc:
-            last = exc
-            status = _transient_status(exc)
-            conn_err = ("اتصال به سایت نشد" in str(exc)
-                        or _is_congestion(exc))
-            if status is None and not conn_err:
-                raise
-            if attempt == 2:
-                raise
-            delay = min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0, 0.2)
-            retry_after = getattr(exc, "retry_after", None)
-            if retry_after:
-                delay = max(delay, min(_RETRY_AFTER_CAP, retry_after))
-            elif status == 429:
-                delay = max(delay, 0.5 * (attempt + 1))
-            time.sleep(delay)
-    raise last  # pragma: no cover
-
+    credentialed = bool(cookie_header or auth_header)
+    token = _BYPASS_AUTO_PROXY.set(True) if credentialed else None
+    try:
+        last: BaseException | None = None
+        for attempt in range(3):
+            try:
+                return _fetch_url_once(url, max_bytes, cookie_header, auth_header)
+            except MirrorError as exc:
+                last = exc
+                status = _transient_status(exc)
+                conn_err = ("اتصال به سایت نشد" in str(exc)
+                            or _is_congestion(exc))
+                if status is None and not conn_err:
+                    raise
+                if attempt == 2:
+                    raise
+                if not credentialed and get_manual_proxy() is None \
+                        and _AUTO_PROXY_MODE != "off" \
+                        and (_is_conn_refused(exc) or "پراکسی" in str(exc)):
+                    if auto_proxy_active():
+                        rotate_auto_proxy()
+                    else:
+                        host = urllib.parse.urlparse(url).hostname or ""
+                        port = 443 if url.lower().startswith("https:") else 80
+                        if host:
+                            activate_auto_proxy(host, port)
+                delay = min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0, 0.2)
+                retry_after = getattr(exc, "retry_after", None)
+                if retry_after:
+                    delay = max(delay, min(_RETRY_AFTER_CAP, retry_after))
+                elif status == 429:
+                    delay = max(delay, 0.5 * (attempt + 1))
+                time.sleep(delay)
+        raise last  # pragma: no cover
+    finally:
+        if token is not None:
+            _BYPASS_AUTO_PROXY.reset(token)
 
 
 # --------------------------------------------------------------------------
@@ -2731,16 +3005,42 @@ _INITIAL_RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 30.0, 45.0, 60.0)
 
 
 def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
-                              connect_progress=None):
+                              connect_progress=None,
+                              auto_proxy_progress=None,
+                              allow_auto_proxy: bool = True):
+    set_auto_proxy_mode(getattr(config, "auto_proxy", "on-block"))
+    parsed = urllib.parse.urlparse(start_url)
+    target_host = parsed.hostname or ""
+    target_port = 443 if parsed.scheme == "https" else 80
+    if allow_auto_proxy and _AUTO_PROXY_MODE == "always" \
+            and get_manual_proxy() is None and not auto_proxy_active():
+        activate_auto_proxy(target_host, target_port,
+                            progress=auto_proxy_progress)
     deadline = time.time() + _INITIAL_RETRY_DEADLINE_SEC
     attempt = 0
+    tried_auto = auto_proxy_active()
     while True:
         try:
             return fetch(start_url, config.max_file_bytes)
         except MirrorError as exc:
             retryable = (_is_conn_refused(exc) or _is_congestion(exc)
                          or _transient_status(exc) is not None)
-            if not retryable or time.time() >= deadline:
+            if not retryable:
+                raise
+            # Direct blocked -> find a free proxy before long backoff.
+            if allow_auto_proxy and not tried_auto \
+                    and get_manual_proxy() is None \
+                    and _AUTO_PROXY_MODE != "off" \
+                    and (_is_conn_refused(exc) or _is_congestion(exc)):
+                tried_auto = True
+                if activate_auto_proxy(target_host, target_port,
+                                       progress=auto_proxy_progress):
+                    continue
+            if auto_proxy_active() and ("پراکسی" in str(exc)
+                                        or _is_conn_refused(exc)):
+                if rotate_auto_proxy():
+                    continue
+            if time.time() >= deadline:
                 raise
             delay = _INITIAL_RETRY_DELAYS[
                 min(attempt, len(_INITIAL_RETRY_DELAYS) - 1)]
@@ -2757,7 +3057,8 @@ def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
 
 def _fetch_main_page(fetch, start_url: str, config: Config,
                      html_override: str | None,
-                     connect_progress=None) -> tuple[str, str, int]:
+                     connect_progress=None, auto_proxy_progress=None,
+                     allow_auto_proxy: bool = True) -> tuple[str, str, int]:
     """Return (final_url, html_text, byte_count) for the start page."""
     if html_override is not None:
         html_text = html_override
@@ -2765,7 +3066,8 @@ def _fetch_main_page(fetch, start_url: str, config: Config,
             raise MirrorError("خروجی رندر مرورگر شبیه صفحه HTML نیست.")
         return start_url, html_text, len(html_text.encode("utf-8"))
     main = _fetch_initial_with_retry(fetch, start_url, config,
-                                     connect_progress)
+                                     connect_progress, auto_proxy_progress,
+                                     allow_auto_proxy)
     if main.content_type and main.content_type not in (
         "text/html", "application/xhtml+xml", "text/plain", "",
     ):
@@ -2812,6 +3114,8 @@ def mirror_site(
     head_fetcher=None,
     preflight_progress=None,
     connect_progress=None,
+    auto_proxy_progress=None,
+    allow_auto_proxy: bool = True,
 ) -> MirrorResult:
     """Download one page + its referenced assets into dest_dir."""
     fetch = fetcher or fetch_url
@@ -2819,7 +3123,8 @@ def mirror_site(
     dest_dir.mkdir(parents=True, exist_ok=True)
     ensure_disk_space(dest_dir, config)
     final_url, html_text, main_bytes = _fetch_main_page(
-        fetch, start_url, config, html_override, connect_progress)
+        fetch, start_url, config, html_override, connect_progress,
+        auto_proxy_progress, allow_auto_proxy)
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
     junk_removed = 0
     if options.strip_junk:
@@ -2954,6 +3259,8 @@ def mirror_site_multi(
     head_fetcher=None,
     preflight_progress=None,
     connect_progress=None,
+    auto_proxy_progress=None,
+    allow_auto_proxy: bool = True,
 ) -> MirrorResult:
     """Copy a whole site exhaustively: BFS over internal links including
     subdomains of the same registrable domain, sitemaps (incl. robots.txt
@@ -2975,7 +3282,8 @@ def mirror_site_multi(
     ensure_disk_space(dest_dir, config)
 
     final_url, start_html, start_bytes = _fetch_main_page(
-        fetch, start_url, config, html_override, connect_progress
+        fetch, start_url, config, html_override, connect_progress,
+        auto_proxy_progress, allow_auto_proxy
     )
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
     main_canonical = canonical_host(main_host)
@@ -6029,6 +6337,7 @@ class TelegramBot:
         self.config = config
         # Site-fetch proxy from .env (PROXY_URL); Telegram never uses it.
         set_proxy_url(config.proxy_url)
+        set_auto_proxy_mode(config.auto_proxy)
         self.api = f"https://api.telegram.org/bot{config.token}"
         self._lock = threading.Lock()
         self._active_users: set[int] = set()
@@ -7166,6 +7475,17 @@ class TelegramBot:
             cookies = load_cookies(self.cookie_store, user_id)
             fetcher = make_cookie_fetcher(cookies)
             head_fetcher = make_cookie_head_fetcher(cookies)
+            # Login session for this site -> NEVER auto free proxy.
+            allow_auto_proxy = not cookie_header_for(url, cookies)
+            if not allow_auto_proxy and auto_proxy_active():
+                clear_auto_proxy()
+
+            def auto_proxy_progress() -> None:
+                if progress_id:
+                    self.edit_message(
+                        chat_id, progress_id,
+                        f"🔎 دارم پروکسی سالم پیدا می‌کنم… ⏳ ({_elapsed()})\n{url}",
+                    )
 
             # SPA rendering: forced with /copyjs, automatic for empty shells.
             html_override = None
@@ -7199,6 +7519,8 @@ class TelegramBot:
                     preflight=preflight_callback, head_fetcher=head_fetcher,
                     preflight_progress=preflight_progress,
                     connect_progress=connect_progress,
+                    auto_proxy_progress=auto_proxy_progress,
+                    allow_auto_proxy=allow_auto_proxy,
                 )
             else:
                 result = mirror_site(
@@ -7208,6 +7530,8 @@ class TelegramBot:
                     preflight=preflight_callback, head_fetcher=head_fetcher,
                     preflight_progress=preflight_progress,
                     connect_progress=connect_progress,
+                    auto_proxy_progress=auto_proxy_progress,
+                    allow_auto_proxy=allow_auto_proxy,
                 )
 
             host = urllib.parse.urlparse(result.final_url).hostname or "site"

@@ -198,7 +198,7 @@ Termux notes:
 | `/history` | Past copies, re-copy with one tap |
 | `/schedule`, `/schedules` | Daily/weekly scheduled backups |
 | `/watch <url>`, `/watches` | Monitor a site for changes (optional auto re-copy) |
-| `/proxy` | Proxy status (masked; set only via `PROXY_URL` in `.env`) |
+| `/proxy` | Manual/auto free-proxy status (masked) |
 | `/myid`, `/menu`, `/help`, `/cancel` | Your Telegram ID, menu, help, abort current flow |
 
 ## ⚙️ Configuration (`.env`)
@@ -220,6 +220,7 @@ Termux notes:
 | `DOWNLOAD_TTL_HOURS` | `24` | Large-ZIP download link lifetime |
 | `PREVIEW_DIR` / `PREVIEW_BASE_URL` | — | Serve previews from a public folder (cPanel) |
 | `PREVIEW_PORT` | `8080` | Built-in preview server port (VPS) |
+| `AUTO_PROXY` | on-block | Auto free-proxy pool: empty = only when origin blocks host IP, `1` = always, `0` = off; never used with login cookies |
 | `PROXY_URL` | — | Optional proxy for **site fetching only** (never Telegram): `socks5://[user:pass@]host:port` or `http://[user:pass@]host:port` — use when the origin blocks the host IP; set in `.env` only, restart after changing |
 | `CHROME_BIN` | — | Headless Chrome for screenshots/SPA rendering |
 | `FTP_*` | — | Optional direct upload to a destination host |

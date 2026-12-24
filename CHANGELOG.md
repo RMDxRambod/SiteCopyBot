@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.5.2
+- **Auto free-proxy pool**: when the origin refuses/blocks the host IP (or `AUTO_PROXY=1` always; `AUTO_PROXY=0` off; default on-block only), the bot finds a working free proxy itself — user-supplied seed proxies first, then public SOCKS5/SOCKS4 lists (ProxyScrape + proxygenerator Stable), parallel-tested against the target host:443 with TLS verification (60s cap, fastest wins, 30min cache), progress «🔎 دارم پروکسی سالم پیدا می‌کنم…», and rotates to the next proxy on failure/refusal mid-copy. SOCKS4/SOCKS4a support added (`socks4://`, curl `socks4a`). **Login cookies/Authorization NEVER go through a free proxy** (credentialed requests bypass it; copies with a login session for the target disable auto-proxy). Manual `PROXY_URL` still wins; `/proxy` shows auto mode + current masked proxy.
+- 231 tests.
+
 ## v4.5.1
 - **Proxy support (`PROXY_URL`)**: optional proxy for **site fetching only** (Telegram never uses it), set in `.env` only — `socks5://[user:pass@]host:port` (stdlib SOCKS5 handshake, domain-name CONNECT = remote DNS) or `http://[user:pass@]host:port` (HTTP CONNECT tunnel). Covers pooled page/asset downloads, preflight HEAD, auto-login, the curl fallback (`--proxy` via 0600 config, never argv) and headless Chrome (`--proxy-server`, host:port only). For when the origin blocks/rate-limits the host IP («کانفیگ بدیم به سایت؟»). The proxy is user-configured/trusted; target URLs are still SSRF-validated (public http/https, ports 80/443) on every hop, and TLS still verifies against the real site. New `/proxy` command shows masked status (password never echoed); changing the proxy is `.env` + restart only.
 - 223 tests.
