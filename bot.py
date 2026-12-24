@@ -69,7 +69,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.4"
+VERSION = "4.4.5"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -765,7 +765,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
     raise MirrorError("سایت بیش از حد ریدایرکت می‌کند.")
 
 
-def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
+def _fetch_url_once(url: str, max_bytes: int, cookie_header: str = "",
               auth_header: str = "") -> FetchResult:
     url = encode_url(url)
     validate_public_url(url)
@@ -810,6 +810,45 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
             "احتمالاً تنظیمات TLS آن سایت با هاست ناسازگار است یا سایت جلوی ربات را می‌گیرد. "
             f"جزئیات: {getattr(last_ssl_error, 'reason', last_ssl_error)} | {curl_error}"
         )
+
+
+_TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
+_RETRY_AFTER_CAP = 15.0
+
+
+def _transient_status(exc: BaseException) -> int | None:
+    """HTTP status if exc is a retryable rate-limit/server error."""
+    import re as _re
+    m = _re.search(r"پاسخ (\d{3}) داد", str(exc))
+    if m and int(m.group(1)) in _TRANSIENT_STATUS:
+        return int(m.group(1))
+    return None
+
+
+def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
+              auth_header: str = "") -> FetchResult:
+    """fetch with retry/backoff on rate-limit (429), transient 5xx and
+    connection resets. v4.4.5: 32 parallel workers against a rate-limiting
+    host made thousands of assets fail permanently; now they back off
+    (1s/2s/4s/8s + jitter) and succeed instead of being dropped."""
+    import random
+    last: BaseException | None = None
+    for attempt in range(5):
+        try:
+            return _fetch_url_once(url, max_bytes, cookie_header, auth_header)
+        except MirrorError as exc:
+            last = exc
+            status = _transient_status(exc)
+            conn_err = "اتصال به سایت نشد" in str(exc)
+            if status is None and not conn_err:
+                raise
+            if attempt == 4:
+                raise
+            delay = min(8.0, 1.0 * (2 ** attempt)) + random.uniform(0, 0.5)
+            if status == 429:
+                delay = max(delay, 2.0 * (attempt + 1))
+            time.sleep(delay)
+    raise last  # pragma: no cover
 
 
 
@@ -1747,6 +1786,7 @@ class AssetDownloader:
         self._progress_lock = threading.Lock()
         self._last_progress = 0.0
         self._completed = 0
+        self._rate_retries: dict[str, int] = {}
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -1809,6 +1849,23 @@ class AssetDownloader:
         try:
             result = self.fetch(url, config.max_file_bytes)
         except Exception as exc:  # one broken asset must not kill the copy
+            # v4.4.5: rate-limited assets requeue (max 3) after a worker
+            # cooldown instead of being dropped; sleeping in the worker
+            # also adaptively lowers concurrency against the host.
+            if _transient_status(exc) == 429:
+                with self._lock:
+                    tries = self._rate_retries.get(url, 0)
+                    if tries < 3:
+                        self._rate_retries[url] = tries + 1
+                        self.seen.discard(url)
+                        self.queue.append(url)
+                        self.queued.add(url)
+                        requeue = True
+                    else:
+                        requeue = False
+                if requeue:
+                    time.sleep(3.0 * (tries + 1))
+                    return
             with self._lock:
                 self.failures.append(f"{url} — {exc}")
             return

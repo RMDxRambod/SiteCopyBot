@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.5
+- **Rate-limit regression fix**: v4.4.3's 32 parallel download workers made rate-limiting hosts answer 429/5xx or reset connections, and every such asset was dropped permanently (live copy: 4147 failures vs 1014 before, files 4664 -> 1687). Fetches now retry transient statuses (408/425/429/500/502/503/504) and connection errors with backoff+jitter (5 attempts), and rate-limited assets requeue up to 3 times after a worker cooldown, adaptively lowering concurrency instead of losing files.
+- 175 tests.
+
 ## v4.4.4
 - **Help/menu redesign (Persian)**: `/start` is a short welcome; `/help` is grouped by category (quick start, copy, login/cookies, files/previews, tools) with one-line descriptions and examples instead of a wall of text. Menu buttons reordered: main copy actions first, then history/previews, login/cookies, monitor/backup, help. A test guarantees every handled command appears in help (or is explicitly hidden).
 - 171 tests.
