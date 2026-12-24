@@ -113,6 +113,8 @@ No `pip install` — there is nothing to install. 🗿
 
 Local notes:
 
+> ⚠️ **In Iran, keep your VPN ON.** Telegram is filtered there, so when running locally or on Termux your VPN must be on or the bot cannot reach Telegram and won't respond. The target site must also be reachable from that same connection. On a foreign host/VPS no VPN is needed.
+
 - The bot lives while the terminal is open. For always-on on a Linux server use `screen`/`tmux` or a small systemd service.
 - **Preview:** the bot has a built-in preview server (`PREVIEW_PORT`, default 8080), but on a home computer the preview link isn't reachable from outside (no public IP). The source ZIP is always delivered via Telegram; for a shareable preview link run the bot on a host/VPS and set `PREVIEW_DIR` + `PREVIEW_BASE_URL` (see cPanel below).
 - Big copies (up to 2 GB) use your own disk locally; the disk guard (`DISK_RESERVE_MB`) keeps it from filling up.
@@ -138,6 +140,8 @@ python bot.py
 ```
 
 Termux notes:
+
+> ⚠️ **In Iran, keep the phone's VPN ON** — Telegram is filtered, so without it the bot on your phone can't reach Telegram. The target site must be reachable from that connection too.
 
 - `termux-wake-lock` stops Android from sleeping the bot mid-copy. Also disable **battery optimization** for Termux in phone settings, or Android will kill the process.
 - Background run: `nohup python bot.py > bot.log 2>&1 &`, watch with `tail -f bot.log`.
