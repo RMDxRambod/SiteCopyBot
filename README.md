@@ -71,20 +71,79 @@ flowchart TD
 
 ## 🚀 Quick start
 
-### Local / VPS
+First create your bot (same for every method below):
 
-```bash
-git clone <your-fork-url> site-copy-bot
-cd site-copy-bot
-cp .env.example .env        # fill BOT_TOKEN + ADMIN_USER_IDS
-python3 bot.py
-```
-
-1. Create a bot with [@BotFather](https://t.me/BotFather) and put its token in `.env` (`BOT_TOKEN=...`). **Never send the token in chat.**
-2. Message your bot `/myid`, put the number in `.env` (`ADMIN_USER_IDS=123456789`).
-3. Restart the bot and send `/start`.
+1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and get its token. **Never send the token in chat.**
+2. You need your numeric Telegram ID: message [@userinfobot](https://t.me/userinfobot), or send `/myid` to your own bot after the first run.
 
 No `pip install` — there is nothing to install. 🗿
+
+### 💻 Local (Windows / macOS / Linux)
+
+1. Install Python **3.10+** from [python.org](https://www.python.org/downloads/) (Windows: tick **Add python.exe to PATH**). Check with `python --version`.
+2. Clone and create your config:
+
+   ```bash
+   git clone https://github.com/RMDxRambod/SiteCopyBot.git
+   cd SiteCopyBot
+   cp .env.example .env
+   ```
+
+   Windows (PowerShell):
+
+   ```powershell
+   git clone https://github.com/RMDxRambod/SiteCopyBot.git
+   cd SiteCopyBot
+   copy .env.example .env
+   notepad .env
+   ```
+
+3. Fill in `.env`:
+
+   ```ini
+   BOT_TOKEN=your-botfather-token
+   ADMIN_USER_IDS=your-numeric-telegram-id
+   ```
+
+4. Run it and send `/start` to your bot:
+
+   ```bash
+   python bot.py
+   ```
+
+Local notes:
+
+- The bot lives while the terminal is open. For always-on on a Linux server use `screen`/`tmux` or a small systemd service.
+- **Preview:** the bot has a built-in preview server (`PREVIEW_PORT`, default 8080), but on a home computer the preview link isn't reachable from outside (no public IP). The source ZIP is always delivered via Telegram; for a shareable preview link run the bot on a host/VPS and set `PREVIEW_DIR` + `PREVIEW_BASE_URL` (see cPanel below).
+- Big copies (up to 2 GB) use your own disk locally; the disk guard (`DISK_RESERVE_MB`) keeps it from filling up.
+
+### 📱 Termux (Android)
+
+It runs on your phone too — great for copying and getting the ZIP:
+
+```bash
+pkg update && pkg upgrade
+pkg install python git
+git clone https://github.com/RMDxRambod/SiteCopyBot.git
+cd SiteCopyBot
+cp .env.example .env
+nano .env
+```
+
+Fill `BOT_TOKEN` and `ADMIN_USER_IDS` in `nano`, save with `Ctrl+O`, exit with `Ctrl+X`, then:
+
+```bash
+termux-wake-lock
+python bot.py
+```
+
+Termux notes:
+
+- `termux-wake-lock` stops Android from sleeping the bot mid-copy. Also disable **battery optimization** for Termux in phone settings, or Android will kill the process.
+- Background run: `nohup python bot.py > bot.log 2>&1 &`, watch with `tail -f bot.log`.
+- **Preview doesn't work on a phone:** no public IP, so the preview link can't be opened from outside. The ZIP arrives via Telegram; live preview needs a host/VPS.
+- Big copies eat phone storage; lower the caps in `.env` if space is tight (e.g. `MAX_TOTAL_MB=500`).
+- Run `termux-setup-storage` once if you want to browse files in phone storage; the bot itself doesn't need it.
 
 ### Shared hosting (cPanel)
 
@@ -143,6 +202,37 @@ No `pip install` — there is nothing to install. 🗿
 Full annotated template: [`.env.example`](.env.example).
 
 🎨 **WordPress theme export:** step-by-step Persian guide for classmates — [docs/wordpress-fa.md](docs/wordpress-fa.md) (install, menus, Loop, WooCommerce, RTL, common errors).
+
+## 📤 Direct upload to destination host (FTP)
+
+Destination credentials live **only** in `.env` on the bot's host, never in chat:
+
+```ini
+FTP_HOST=ftp.example.com
+FTP_PORT=21
+FTP_USER=username
+FTP_PASS=password
+FTP_REMOTE_DIR=public_html
+FTP_TLS=1
+```
+
+When set, an "upload to destination host" button appears after every copy (and
+after a WordPress backup check). Copy files stay on the bot host for
+`JOB_TTL_HOURS` (default 6) so the button works, then are cleaned up.
+
+## 🔄 WordPress migration
+
+Send a WordPress backup ZIP to the bot. It inspects it (WordPress version,
+themes, plugins, database `.sql`, wp-config) and reports what's left to do.
+
+- **Telegram cap:** bots can't download files over ~**20 MB**; upload big
+  backups straight to the host instead.
+- With FTP configured, you get an upload button for the WordPress files.
+- DB import is automatic only when all `WP_DB_HOST/NAME/USER/PASS` are set in
+  `.env`, a `.sql` is in the backup, and a `mysql` client exists on the host
+  (then `wp-config.php` is generated too). Otherwise the bot lists the exact
+  manual steps.
+- Backup PHP files are never executed or previewed on the bot host.
 
 ## ❓ FAQ / Limitations
 
