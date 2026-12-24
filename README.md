@@ -214,7 +214,7 @@ Termux notes:
 | `DOWNLOAD_WORKERS` | `32` | Max parallel asset downloads per host (1–64); concurrency adapts automatically (starts 12/host, AIMD); retryable files rotate and retry until they land (only permanent 404/410 drop); live status at `<PREVIEW_BASE_URL>/_status.json` |
 | `PAGE_WORKERS` | `12` | Parallel page crawl workers (1–64) |
 | `DISK_RESERVE_MB` | `500` | Free disk space always kept on the host (`0` disables the guard) |
-| `PREFLIGHT_TIMEOUT_SECONDS` | `60` | Time budget for the pre-download size estimate (HEAD requests) |
+| `PREFLIGHT_TIMEOUT_SECONDS` | `10` | Time budget for the pre-download size estimate (sampled HEADs, hard cap 10s — never stalls the copy) |
 | `PREVIEW_TTL_HOURS` | `2` | Temporary preview lifetime |
 | `DOWNLOAD_TTL_HOURS` | `24` | Large-ZIP download link lifetime |
 | `PREVIEW_DIR` / `PREVIEW_BASE_URL` | — | Serve previews from a public folder (cPanel) |

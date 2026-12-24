@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.9
+- **Preflight stall fix**: after the page phase the copy froze for minutes HEAD-ing ~4867 assets for the size estimate (602 pages done, progress message frozen) — the old pool exit awaited every slow HEAD even past the deadline. Preflight now has a **hard 10s cap** (config/env clamped, running HEADs abandoned via `shutdown(wait=False, cancel_futures=True)`), HEADs at most **300 sampled assets** and extrapolates, per-HEAD timeout 3s with **no retries**, heartbeat progress («🔎 مرحله برآورد حجم» + elapsed, `_status.json` phase=`preflight`), and an incomplete/unknown estimate **never blocks** the copy (in-download disk guard is the backstop); only a complete estimate that cannot fit stops early.
+- 204 tests.
+
 ## v4.4.8
 - **Stale pooled-connection fix (`Request-sent`)**: a keep-alive connection left in a bad state made `http.client` raise `CannotSendRequest("Request-sent")` / `ResponseNotReady` / `ImproperConnectionState` on the next request; it was not classified as stale and the broken connection stayed in the pool, so every retry reused it and the copy died at start («اتصال به سایت نشد: Request-sent»). Those state errors now discard the pooled connection and retry on a fresh socket (all pooled paths: pages, assets, preflight HEAD), are classified as congestion/retryable everywhere, and any pooled-request error drops the connection so upper retries never reuse a broken one. Login path also wraps `http.client` state errors as retryable connection errors.
 - 199 tests.

@@ -70,7 +70,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.8"
+VERSION = "4.4.9"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -195,7 +195,10 @@ class Config:
     disk_reserve_bytes: int = 500 * 1024 * 1024
     # v4.4 preflight: HEAD-based size estimate before asset downloads.
     # 0 timeout disables the estimate (report still sent, all unknown).
-    preflight_timeout_seconds: float = 60.0
+    # v4.4.9: HARD cap 10s total — preflight must never stall the copy
+    # (live: 602 pages done, then frozen for minutes estimating ~4867
+    # assets). Sampled (max 300), no HEAD retries, 3s per HEAD.
+    preflight_timeout_seconds: float = 10.0
     preflight_workers: int = 32
     # v3: retained copy jobs (for the FTP-upload button)
     job_ttl_hours: float = 6.0
@@ -282,7 +285,7 @@ class Config:
             download_workers=min(64, max(1, env_int_migrated("DOWNLOAD_WORKERS", 32))),
             page_workers=min(64, max(1, env_int("PAGE_WORKERS", 12))),
             disk_reserve_bytes=max(0, env_int("DISK_RESERVE_MB", 500)) * 1024 * 1024,
-            preflight_timeout_seconds=max(0.0, _env_float("PREFLIGHT_TIMEOUT_SECONDS", 60.0)),
+            preflight_timeout_seconds=min(10.0, max(0.0, _env_float("PREFLIGHT_TIMEOUT_SECONDS", 10.0))),
             preflight_workers=min(64, max(1, env_int_migrated("PREFLIGHT_WORKERS", 32))),
             job_ttl_hours=max(0.1, _env_float("JOB_TTL_HOURS", 6.0)),
             chrome_bin=os.environ.get("CHROME_BIN", "").strip(),
@@ -591,7 +594,8 @@ def _get_conn(scheme: str, host: str, port: int,
 
 
 def _pooled_request(url: str, method: str, headers: dict,
-                    context: ssl.SSLContext | None, timeout: float | None = None):
+                    context: ssl.SSLContext | None, timeout: float | None = None,
+                    retries: int = 3):
     """One request on a pooled connection -> (key, response).
 
     Retries once with a fresh connection when a reused socket turns out
@@ -612,7 +616,7 @@ def _pooled_request(url: str, method: str, headers: dict,
     # somehow lands in a bad state is discarded and retried once more
     # (GET/HEAD are idempotent). The broken connection NEVER stays in
     # the pool, so upper-layer retries cannot reuse it.
-    for attempt in range(3):
+    for attempt in range(max(1, retries)):
         key, conn, reused = _get_conn(scheme, host, port, context, timeout)
         conn.timeout = timeout
         if conn.sock is not None:
@@ -622,7 +626,7 @@ def _pooled_request(url: str, method: str, headers: dict,
             return key, conn.getresponse()
         except _STALE_CONN_ERRORS:
             _drop_conn(key)
-            if attempt == 2:
+            if attempt >= max(1, retries) - 1:
                 raise
         except Exception:
             _drop_conn(key)
@@ -1011,11 +1015,13 @@ class PreflightError(MirrorError):
 
 
 def head_content_length(url: str, cookie_header: str = "",
-                        auth_header: str = "", timeout: float = 5.0) -> int | None:
+                        auth_header: str = "", timeout: float = 3.0) -> int | None:
     """Content-Length via HEAD (Range GET fallback); None when unknown.
 
     v4.4.3: runs on the keep-alive pool, so preflight HEADs to the same
-    host reuse one TLS connection per worker thread."""
+    host reuse one TLS connection per worker thread.
+    v4.4.9: NO retries and a short 3s timeout — a size estimate is
+    never worth stalling the copy for."""
     url = encode_url(url)
     try:
         validate_public_url(url)
@@ -1031,10 +1037,10 @@ def head_content_length(url: str, cookie_header: str = "",
     def request(method: str, extra: dict | None = None):
         current = url
         hdrs = dict(headers, **(extra or {}))
-        for _ in range(6):
+        for _ in range(4):
             validate_public_url(current)
             key, response = _pooled_request(current, method, hdrs, None,
-                                            timeout=timeout)
+                                            timeout=timeout, retries=1)
             if response.status in (301, 302, 303, 307, 308) and \
                     response.headers.get("Location"):
                 current = encode_url(urllib.parse.urljoin(
@@ -1088,45 +1094,69 @@ def head_content_length(url: str, cookie_header: str = "",
         return None
     return None
 
-def estimate_asset_sizes(urls, head_fetcher, workers: int = 32,
-                         deadline_seconds: float = 60.0) -> tuple[int, int, int]:
-    """(known_bytes, known_count, unknown_count) via parallel HEADs.
+PREFLIGHT_HARD_CAP_SEC = 10.0   # v4.4.9: preflight NEVER blocks longer
+PREFLIGHT_SAMPLE_MAX = 300      # HEAD at most this many assets, extrapolate
 
-    Bounded by deadline_seconds overall; anything not answered in time
-    counts as unknown instead of blocking the copy.
+
+def estimate_asset_sizes(urls, head_fetcher, workers: int = 32,
+                         deadline_seconds: float = 10.0,
+                         heartbeat=None) -> tuple[int, int, int]:
+    """(estimated_bytes, known_count, unknown_count) via sampled HEADs.
+
+    v4.4.9 hard rules (live stall: 602 pages done, then frozen minutes
+    HEAD-ing ~4867 assets under rate-limit):
+    - total wall time capped at min(deadline_seconds, 10s) — the pool is
+      shut down with wait=False + cancel_futures, so slow HEADs still
+      running at the cap are ABANDONED, never awaited (the old
+      ``with ThreadPoolExecutor`` exit waited for every future);
+    - at most 300 assets are HEAD-ed (evenly spaced sample) and the
+      known average is extrapolated to the whole queue;
+    - heartbeat(elapsed_sec, checked, sampled) fires ~every 2s so the
+      progress message/status never look frozen.
+    Anything unanswered counts as unknown; the copy always proceeds.
     """
     urls = list(urls)
-    if not urls:
+    total = len(urls)
+    if not total:
         return 0, 0, 0
     if head_fetcher is None or deadline_seconds <= 0:
-        return 0, 0, len(urls)
+        return 0, 0, total
+    cap = min(float(deadline_seconds), PREFLIGHT_HARD_CAP_SEC)
+    if total > PREFLIGHT_SAMPLE_MAX:
+        step = total / PREFLIGHT_SAMPLE_MAX
+        sample = [urls[int(i * step)] for i in range(PREFLIGHT_SAMPLE_MAX)]
+    else:
+        sample = urls
     workers = min(64, max(1, int(workers or 1)))
-    deadline = time.time() + deadline_seconds
-    known_bytes = known = 0
-    index = 0
-    with ThreadPoolExecutor(max_workers=workers,
-                            thread_name_prefix="sitecopy-head") as pool:
-        pending: dict = {}
-        while index < len(urls) or pending:
-            while index < len(urls) and len(pending) < workers * 4 \
-                    and time.time() < deadline:
-                pending[pool.submit(head_fetcher, urls[index])] = urls[index]
-                index += 1
-            if not pending:
-                break
-            remaining = deadline - time.time()
+    started = time.monotonic()
+    deadline = started + cap
+    known_bytes = known = checked = 0
+    last_beat = 0.0
+
+    def beat(force=False):
+        nonlocal last_beat
+        now = time.monotonic()
+        if heartbeat and (force or now - last_beat >= 2.0):
+            last_beat = now
+            try:
+                heartbeat(now - started, checked, len(sample))
+            except Exception:
+                pass
+
+    beat(force=True)
+    pool = ThreadPoolExecutor(max_workers=workers,
+                              thread_name_prefix="sitecopy-head")
+    try:
+        pending = {pool.submit(head_fetcher, u): u for u in sample}
+        while pending:
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                for fut in pending:
-                    fut.cancel()
                 break
-            done, _ = wait(pending, timeout=remaining,
+            done, _ = wait(pending, timeout=min(remaining, 2.0),
                            return_when=FIRST_COMPLETED)
-            if not done:
-                for fut in pending:
-                    fut.cancel()
-                break
             for fut in done:
                 pending.pop(fut, None)
+                checked += 1
                 try:
                     size = fut.result()
                 except Exception:
@@ -1134,7 +1164,17 @@ def estimate_asset_sizes(urls, head_fetcher, workers: int = 32,
                 if isinstance(size, int) and size >= 0:
                     known_bytes += size
                     known += 1
-    return known_bytes, known, len(urls) - known
+            beat()
+    finally:
+        # Abandon, never await: cancel queued futures, let running
+        # HEADs die on their own 3s timeout in the background.
+        pool.shutdown(wait=False, cancel_futures=True)
+    beat(force=True)
+    if known and len(sample) < total:
+        estimated = int(known_bytes / known * total)
+    else:
+        estimated = known_bytes
+    return estimated, known, total - known
 
 
 def format_host_status_fa(free_bytes: int | None, reserve_bytes: int) -> str:
@@ -1178,27 +1218,42 @@ def format_preflight_fa(report: dict) -> str:
 
 def run_preflight(dest_dir: Path, config: Config, pages: int,
                   page_bytes: int, queued_urls, head_fetcher=None,
-                  callback=None) -> dict:
+                  callback=None, status=None, heartbeat=None) -> dict:
     """Estimate + report; raise PreflightError before assets if no fit.
 
     needed = asset bytes still to download + preview copy of the whole
     mirror + approximate zip (80% of mirror). Pages are already on disk.
     Unknown sizes never block: the in-download guard is the backstop.
     """
+    queued_list = list(queued_urls)
+    if status is not None:
+        status.update(phase="preflight", pages_done=pages,
+                      pages_remaining=0, files_remaining=len(queued_list),
+                      force=True)
+
+    def _beat(elapsed, checked, sampled):
+        if status is not None:
+            status.update(phase="preflight", force=True)
+        if heartbeat is not None:
+            heartbeat(elapsed, checked, sampled)
+
     known_bytes, known_count, unknown_count = estimate_asset_sizes(
-        queued_urls, head_fetcher,
+        queued_list, head_fetcher,
         workers=getattr(config, "preflight_workers", 16),
-        deadline_seconds=getattr(config, "preflight_timeout_seconds", 60.0),
+        deadline_seconds=getattr(config, "preflight_timeout_seconds", 10.0),
+        heartbeat=_beat,
     )
     mirror_estimate = page_bytes + known_bytes
     zip_estimate = int(mirror_estimate * 0.8)
     needed = known_bytes + mirror_estimate + zip_estimate
     free = disk_free_bytes(dest_dir)
     reserve = getattr(config, "disk_reserve_bytes", 500 * 1024 * 1024)
-    fits = free is None or needed <= max(0, free - reserve)
+    complete = unknown_count == 0
+    fits = (not complete or free is None
+            or needed <= max(0, free - reserve))
     report = {
         "pages": pages,
-        "queued_files": len(list(queued_urls)),
+        "queued_files": len(queued_list),
         "known_bytes": known_bytes,
         "known_files": known_count,
         "unknown_files": unknown_count,
@@ -1209,6 +1264,7 @@ def run_preflight(dest_dir: Path, config: Config, pages: int,
         "free_bytes": free,
         "reserve_bytes": reserve,
         "fits": fits,
+        "estimate_complete": complete,
     }
     if callback is not None:
         try:
@@ -2447,6 +2503,7 @@ def mirror_site(
     options=None,
     preflight=None,
     head_fetcher=None,
+    preflight_progress=None,
 ) -> MirrorResult:
     """Download one page + its referenced assets into dest_dir."""
     fetch = fetcher or fetch_url
@@ -2471,7 +2528,8 @@ def mirror_site(
                   queued_urls=list(downloader.queue),
                   head_fetcher=head_fetcher if head_fetcher is not None
                   else (head_content_length if fetcher is None else None),
-                  callback=preflight)
+                  callback=preflight, status=status,
+                  heartbeat=preflight_progress)
     downloader.process()
     failures = list(downloader.failures)
     file_cap_skipped = downloader.queue_skipped + downloader.cap_skipped
@@ -2585,6 +2643,7 @@ def mirror_site_multi(
     page_progress=None,
     preflight=None,
     head_fetcher=None,
+    preflight_progress=None,
 ) -> MirrorResult:
     """Copy a whole site exhaustively: BFS over internal links including
     subdomains of the same registrable domain, sitemaps (incl. robots.txt
@@ -2858,7 +2917,8 @@ def mirror_site_multi(
         queued_urls=list(downloader.queue),
         head_fetcher=head_fetcher if head_fetcher is not None
         else (head_content_length if fetcher is None else None),
-        callback=preflight)
+        callback=preflight, status=status,
+        heartbeat=preflight_progress)
     downloader.process()
     failures.extend(downloader.failures)
     file_cap_skipped = downloader.queue_skipped + downloader.cap_skipped
@@ -6680,6 +6740,17 @@ class TelegramBot:
                         f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، {remaining} مورد مونده. ⏳ ({_elapsed()})\n{url}",
                     )
 
+            def preflight_progress(elapsed: float, checked: int,
+                                   sampled: int) -> None:
+                now = time.time()
+                if progress_id and now - last_edit[0] >= 2:
+                    last_edit[0] = now
+                    self.edit_message(
+                        chat_id, progress_id,
+                        f"🔎 مرحله برآورد حجم: {checked} از {sampled} فایل "
+                        f"بررسی شد. ⏳ ({_elapsed()})\n{url}",
+                    )
+
             def page_progress(info: dict) -> None:
                 if progress_id:
                     self.edit_message(
@@ -6723,6 +6794,7 @@ class TelegramBot:
                     fetcher=fetcher, options=options,
                     page_progress=page_progress,
                     preflight=preflight_callback, head_fetcher=head_fetcher,
+                    preflight_progress=preflight_progress,
                 )
             else:
                 result = mirror_site(
@@ -6730,6 +6802,7 @@ class TelegramBot:
                     progress=progress, html_override=html_override,
                     fetcher=fetcher, options=options,
                     preflight=preflight_callback, head_fetcher=head_fetcher,
+                    preflight_progress=preflight_progress,
                 )
 
             host = urllib.parse.urlparse(result.final_url).hostname or "site"

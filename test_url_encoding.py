@@ -105,7 +105,7 @@ class FetchLayerTests(unittest.TestCase):
             def read(self, *args):
                 return b""
 
-        def fake_pooled(url, method, headers, context, timeout=20):
+        def fake_pooled(url, method, headers, context, timeout=20, **kw):
             seen.append(url)
             return ("k",), FakeResponse()
 
