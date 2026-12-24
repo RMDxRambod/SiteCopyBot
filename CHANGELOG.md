@@ -1,5 +1,12 @@
 # Changelog
 
+## v4.5.5
+- **Overnight audit fixes**: proxy thundering-herd guard (`rotate_auto_proxy(expected_identity)` no-op when already rotated, single-flight proxy search, initial-retry deadline + rotation cap); tail-stall counts in-flight files, stamps rotation after the search, progress counts unique files (redirect aliases once), terminal failures count as progress, stall clock resets at download start; `AUTO_PROXY=off` clears the pool and `get_proxy()` respects the mode.
+- **Resume safety**: copy-job errors no longer delete a job with a checkpoint (kept resumable with a `/resume` message); snapshots include in-flight asset URLs and restore requeues them; asset mapping/hash commit only after an atomic temp+replace write (rollback on error, collision-suffix loop); single-page `_pages_tmp` spool removed from output/zip/preview; `save_job_state` uses a unique tmp file + lock.
+- **Credential/SSRF hardening**: Cookie/Authorization stripped on cross-host redirects (fetch, HEAD, curl, login follow); login never uses an auto free proxy (manual `PROXY_URL` only); cross-host login form actions and GET password forms rejected with a Persian message; cookie clear removes exact+parent; login cookies never stored on public suffixes (github.io/blogspot.com/...); Bearer prefix fixed in the HEAD fetcher; auto-proxy candidates reject private/loopback/link-local/CGNAT IPs (`is_global`); WordPress theme PHP escapes body class and asset paths; API `success:false`/`ok:false` is failure despite cookie changes.
+- **Preflight/limiter**: a known lower-bound size that already exceeds free space blocks even with unknown sizes (unknowns alone still never block); AdaptiveLimiter failure resets the success streak; idle scheduler respects Retry-After/429/503 backoff instead of hot-looping.
+- 274 tests.
+
 ## v4.5.4
 - **Resume/checkpoint**: copy jobs persist state to `data/jobs/<id>/state.json` periodically and on cancel (source, pages, asset queue done/remaining, failures). `/cancel` now really stops the job and offers «▶️ ادامه کپی» / «📦 همینا رو زیپ کن»; `/resume` (and the menu button) continues the same job after cancel or bot restart, downloading only remaining files, then finalizes preview+zip with ALL files. Partial finalize zips what was downloaded. Resumable jobs are never auto-deleted by cleanup.
 - **Tail stall**: 60s without progress rotates the auto proxy (or activates the pool) automatically.

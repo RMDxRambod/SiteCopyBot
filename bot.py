@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.4"
+VERSION = "4.5.5"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -402,10 +402,10 @@ def _ip_is_public(ip_text: str) -> bool:
         ip = ipaddress.ip_address(ip_text)
     except ValueError:
         return False
-    return not (
-        ip.is_private or ip.is_loopback or ip.is_link_local
-        or ip.is_multicast or ip.is_reserved or ip.is_unspecified
-    )
+    # is_global rejects CGNAT 100.64/10 (not is_private in older
+    # semantics) plus private/loopback/link-local/documentation ranges.
+    return bool(ip.is_global) and not (
+        ip.is_multicast or ip.is_reserved or ip.is_unspecified)
 
 
 _PCT_ESCAPE_RE = re.compile(r"%[0-9a-fA-F]{2}")
@@ -595,6 +595,7 @@ _AUTO_PROXY_CURRENT: ProxyConfig | None = None
 _AUTO_PROXY_POOL: list[ProxyConfig] = []
 _AUTO_PROXY_TARGET = ""
 _AUTO_PROXY_LOCK = threading.Lock()
+_AUTO_PROXY_SEARCH_LOCK = threading.Lock()  # single-flight search (v4.5.5)
 _AUTO_PROXY_CACHE: dict[str, tuple[float, list[ProxyConfig]]] = {}
 # When set (credentialed request), auto free proxies are bypassed: login
 # cookies / Authorization must NEVER travel through an untrusted proxy.
@@ -637,8 +638,13 @@ def parse_auto_proxy_mode(raw: str) -> str:
 
 
 def set_auto_proxy_mode(mode: str) -> str:
-    global _AUTO_PROXY_MODE
+    global _AUTO_PROXY_MODE, _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL, _AUTO_PROXY_TARGET
     _AUTO_PROXY_MODE = parse_auto_proxy_mode(mode)
+    if _AUTO_PROXY_MODE == "off":
+        with _AUTO_PROXY_LOCK:
+            _AUTO_PROXY_CURRENT = None
+            _AUTO_PROXY_POOL = []
+            _AUTO_PROXY_TARGET = ""
     return _AUTO_PROXY_MODE
 
 
@@ -666,7 +672,7 @@ def get_proxy() -> ProxyConfig | None:
     manual = get_manual_proxy()
     if manual is not None:
         return manual
-    if _BYPASS_AUTO_PROXY.get():
+    if _BYPASS_AUTO_PROXY.get() or _AUTO_PROXY_MODE == "off":
         return None
     with _AUTO_PROXY_LOCK:
         return _AUTO_PROXY_CURRENT
@@ -714,6 +720,18 @@ def _parse_proxy_candidates(text: str, scheme: str = "socks5") -> list[ProxyConf
             continue
         if cfg is None:
             continue
+        # SSRF: public lists are untrusted; never connect to a
+        # private/loopback/link-local/CGNAT proxy endpoint.
+        host_l = cfg.host.lower().strip(".")
+        if host_l in ("localhost",) or host_l.endswith((".local", ".internal")):
+            continue
+        try:
+            ipaddress.ip_address(cfg.host)
+        except ValueError:
+            pass  # hostname candidate: literal-IP check n/a
+        else:
+            if not _ip_is_public(cfg.host):
+                continue
         key = (cfg.scheme, cfg.host, cfg.port)
         if key in seen:
             continue
@@ -759,6 +777,17 @@ def _test_proxy_candidate(cfg: ProxyConfig, target_host: str,
 
 
 def find_auto_proxies(target_host: str, target_port: int = 443,
+                      progress=None, budget_sec: float | None = None,
+                      list_fetcher=None, tester=None) -> list[ProxyConfig]:
+    """Single-flight wrapper: concurrent searches serialize, and waiters
+    then hit the positive/negative cache instead of re-searching."""
+    with _AUTO_PROXY_SEARCH_LOCK:
+        return _find_auto_proxies_locked(
+            target_host, target_port, progress=progress,
+            budget_sec=budget_sec, list_fetcher=list_fetcher, tester=tester)
+
+
+def _find_auto_proxies_locked(target_host: str, target_port: int = 443,
                       progress=None, budget_sec: float | None = None,
                       list_fetcher=None, tester=None) -> list[ProxyConfig]:
     """Seeds first, then public lists; parallel-test vs target, fastest first."""
@@ -843,21 +872,34 @@ def activate_auto_proxy(target_host: str, target_port: int = 443,
     return found[0]
 
 
-def rotate_auto_proxy() -> ProxyConfig | None:
-    """Drop current auto proxy, switch to next cached one (or re-find)."""
+def rotate_auto_proxy(expected_identity=None) -> ProxyConfig | None:
+    """Drop current auto proxy, switch to next cached one (or re-find).
+
+    Thundering-herd guard (v4.5.5): when expected_identity is given and
+    the current proxy has already changed since the caller's failure,
+    this is a no-op returning the (new) current proxy — one failure
+    wave causes exactly one rotation."""
     global _AUTO_PROXY_CURRENT, _AUTO_PROXY_POOL
     with _AUTO_PROXY_LOCK:
         current, pool, target = _AUTO_PROXY_CURRENT, list(_AUTO_PROXY_POOL), _AUTO_PROXY_TARGET
     if current is None:
         return None
+    if expected_identity is not None and current.identity != expected_identity:
+        return current
     rest = [c for c in pool if c.identity != current.identity]
     if not rest and target:
         with _AUTO_PROXY_LOCK:
+            if _AUTO_PROXY_CURRENT is not None and \
+                    _AUTO_PROXY_CURRENT.identity != current.identity:
+                return _AUTO_PROXY_CURRENT  # already rotated/refound
             _AUTO_PROXY_CACHE.pop(target, None)
             _AUTO_PROXY_NEGATIVE.pop(target, None)
         return activate_auto_proxy(
             target, progress=_AUTO_PROXY_PROGRESS.get())
     with _AUTO_PROXY_LOCK:
+        if _AUTO_PROXY_CURRENT is not None and \
+                _AUTO_PROXY_CURRENT.identity != current.identity:
+            return _AUTO_PROXY_CURRENT  # someone else rotated first
         _AUTO_PROXY_POOL = rest
         _AUTO_PROXY_CURRENT = rest[0] if rest else None
     return _AUTO_PROXY_CURRENT
@@ -998,11 +1040,34 @@ def _proxy_connect_socket(host: str, port: int,
     return sock
 
 
+def _url_host_key(url: str) -> str:
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower().strip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _same_url_host(a: str, b: str) -> bool:
+    return bool(_url_host_key(a)) and _url_host_key(a) == _url_host_key(b)
+
+
+def _strip_credential_headers(headers: dict) -> dict:
+    return {k: v for k, v in headers.items()
+            if k.lower() not in ("cookie", "authorization")}
+
+
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         newurl = encode_url(newurl)
         validate_public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and req is not None and \
+                not _same_url_host(getattr(req, "full_url", ""), newurl):
+            # Never leak Cookie/Authorization to a different host.
+            for store in (getattr(new_req, "headers", {}),
+                          getattr(new_req, "unredirected_hdrs", {})):
+                for key in list(store):
+                    if key.lower() in ("cookie", "authorization"):
+                        del store[key]
+        return new_req
 
 
 @dataclass
@@ -1174,6 +1239,8 @@ def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None
                 _drop_conn(key)
             if response.will_close:
                 _drop_conn(key)
+            if not _same_url_host(current, location):
+                headers = _strip_credential_headers(headers)
             current = location
             continue
         if status >= 400:
@@ -1377,7 +1444,11 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 header_path.read_text(encoding="utf-8", errors="ignore")
             )
             if status in (301, 302, 303, 307, 308) and headers.get("location"):
-                current = encode_url(urllib.parse.urljoin(current, headers["location"]))
+                nxt = encode_url(urllib.parse.urljoin(current, headers["location"]))
+                if not _same_url_host(current, nxt):
+                    cookie_header = ""
+                    auth_header = ""
+                current = nxt
                 continue
             if status >= 400 or status == 0:
                 raise MirrorError(f"سایت پاسخ {status or 'نامشخص'} داد.",
@@ -1530,6 +1601,7 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
     try:
         last: BaseException | None = None
         for attempt in range(3):
+            _attempt_proxy = get_proxy()
             try:
                 return _fetch_url_once(url, max_bytes, cookie_header, auth_header)
             except MirrorError as exc:
@@ -1545,7 +1617,8 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
                         and _AUTO_PROXY_MODE != "off" \
                         and (_is_conn_refused(exc) or "پراکسی" in str(exc)):
                     if auto_proxy_active():
-                        rotate_auto_proxy()
+                        rotate_auto_proxy(
+                            _attempt_proxy.identity if _attempt_proxy else None)
                     else:
                         host = urllib.parse.urlparse(url).hostname or ""
                         port = 443 if url.lower().startswith("https:") else 80
@@ -1610,8 +1683,11 @@ def head_content_length(url: str, cookie_header: str = "",
                                             timeout=timeout, retries=1)
             if response.status in (301, 302, 303, 307, 308) and \
                     response.headers.get("Location"):
-                current = encode_url(urllib.parse.urljoin(
+                nxt = encode_url(urllib.parse.urljoin(
                     current, response.headers["Location"]))
+                if not _same_url_host(current, nxt):
+                    hdrs = _strip_credential_headers(hdrs)
+                current = nxt
                 try:
                     response.read(65536)
                 except Exception:
@@ -1816,8 +1892,10 @@ def run_preflight(dest_dir: Path, config: Config, pages: int,
     free = disk_free_bytes(dest_dir)
     reserve = getattr(config, "disk_reserve_bytes", 500 * 1024 * 1024)
     complete = unknown_count == 0
-    fits = (not complete or free is None
-            or needed <= max(0, free - reserve))
+    # needed is a LOWER bound (unknown sizes only add). If even the
+    # lower bound exceeds free space, block despite unknowns; unknown
+    # sizes alone never block when the lower bound fits.
+    fits = (free is None or needed <= max(0, free - reserve))
     report = {
         "pages": pages,
         "queued_files": len(queued_list),
@@ -2310,10 +2388,29 @@ def canonical_host(host: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+# Multi-tenant public suffixes: user.github.io is registrable, github.io
+# itself must never receive a shared login cookie / same-site treatment.
+_PUBLIC_SUFFIXES = {
+    "github.io", "gitlab.io", "bitbucket.io", "blogspot.com",
+    "wordpress.com", "tumblr.com", "typepad.com", "livejournal.com",
+    "herokuapp.com", "netlify.app", "vercel.app", "pages.dev",
+    "workers.dev", "firebaseapp.com", "web.app", "appspot.com",
+    "s3.amazonaws.com", "azurewebsites.net", "cloudfront.net",
+    "githubusercontent.com", "readthedocs.io", "gitbook.io",
+    "notion.site", "wixsite.com", "squarespace.com", "myshopify.com",
+    "surge.sh", "glitch.me", "replit.dev", "repl.co", "pantheonsite.io",
+    "dreamhosters.com", "webflow.io", "framer.website", "bubbleapps.io",
+    "softr.app", "carrd.co", "weebly.com", "jimdosite.com",
+}
+
+
 def registrable_domain(host: str) -> str | None:
-    """example.com from shop.example.com; None for IPs/localhost/one label."""
+    """example.com from shop.example.com; None for IPs/localhost/one label
+    and for a bare public suffix (github.io)."""
     host = canonical_host(host)
     if not host or host == "localhost" or "." not in host:
+        return None
+    if host in _PUBLIC_SUFFIXES:
         return None
     try:
         ipaddress.ip_address(host)
@@ -2321,8 +2418,11 @@ def registrable_domain(host: str) -> str | None:
     except ValueError:
         pass
     labels = host.split(".")
-    if len(labels) >= 3 and ".".join(labels[-2:]) in _TWO_LEVEL_SUFFIXES:
+    if len(labels) >= 3 and ".".join(labels[-2:]) in \
+            (_TWO_LEVEL_SUFFIXES | _PUBLIC_SUFFIXES):
         return ".".join(labels[-3:])
+    if len(labels) >= 4 and ".".join(labels[-3:]) in _PUBLIC_SUFFIXES:
+        return ".".join(labels[-4:])
     return ".".join(labels[-2:])
 
 
@@ -2545,6 +2645,8 @@ class AdaptiveLimiter:
             if outcome == "congested":
                 st["limit"] = max(1.0, st["limit"] / 2)
                 st["streak"] = 0
+            elif outcome == "failure":
+                st["streak"] = 0  # a failure breaks the success window
             elif outcome == "success":
                 st["streak"] += 1
                 if st["streak"] >= max(1, int(st["limit"])):
@@ -2628,16 +2730,33 @@ class CopyCancelled(Exception):
     """User cancelled; checkpoint state is saved for /resume."""
 
 
+_JOB_STATE_LOCK = threading.Lock()
+
+
 def save_job_state(job_dir: Path, state: dict) -> None:
-    """Atomic checkpoint at data/jobs/<id>/state.json (v4.5.4)."""
+    """Atomic checkpoint at data/jobs/<id>/state.json (v4.5.4).
+
+    v4.5.5: unique tmp name per call + a lock, so concurrent checkpoint
+    writers (progress hook vs cancel handler) cannot clobber each
+    other's tmp file or interleave a torn state.json."""
+    tmp = None
     try:
         job_dir.mkdir(parents=True, exist_ok=True)
         state = dict(state, saved_at=time.time())
-        tmp = job_dir / "state.json.tmp"
-        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, job_dir / "state.json")
+        tmp = job_dir / (f"state.json.{os.getpid()}."
+                         f"{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+        with _JOB_STATE_LOCK:
+            tmp.write_text(json.dumps(state, ensure_ascii=False),
+                           encoding="utf-8")
+            os.replace(tmp, job_dir / "state.json")
     except Exception:
         pass  # checkpointing must never break a copy
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_job_state(job_dir: Path) -> dict | None:
@@ -2687,7 +2806,7 @@ class AssetDownloader:
         self.requests = 0
         self.cap_skipped = 0
         self.disk_stopped = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._progress_lock = threading.Lock()
         self._last_progress = 0.0
         self._completed = 0
@@ -2706,6 +2825,9 @@ class AssetDownloader:
         self._last_progress_count = 0
         self._last_progress_time = time.time()
         self._tail_rotated_at = 0.0
+        self._in_flight_urls: set[str] = set()
+        self._terminal = 0
+        self._delayed_protected: dict[str, float] = {}  # url -> ready (Retry-After/congestion)
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -2721,6 +2843,13 @@ class AssetDownloader:
                 self.queue.append(url)
                 self.queued.add(url)
 
+    def _note_terminal(self) -> None:
+        """Any terminal outcome (success/permanent failure/cap) is
+        progress for tail-stall purposes."""
+        with self._lock:
+            self._terminal += 1
+            self._last_progress_time = time.time()
+
     def _report_progress(self, force: bool = False) -> None:
         if not self.progress and self.status is None:
             return
@@ -2730,7 +2859,9 @@ class AssetDownloader:
                 return
             self._last_progress = now
             with self._lock:
-                done = len(self.mapping) + self.reserved_files
+                # Unique files only: a redirect alias (2 URLs -> 1 local
+                # path) must not double-count progress.
+                done = len(set(self.mapping.values())) + self.reserved_files
                 remaining = (len(self.queue) + len(self._delayed)
                              + self._in_flight)
                 failures = len(self.failures)
@@ -2751,9 +2882,14 @@ class AssetDownloader:
 
     def snapshot(self) -> dict:
         with self._lock:
-            queue = list(self.queue) + [u for _, _, u in sorted(self._delayed)]
+            in_flight = [u for u in sorted(self._in_flight_urls)
+                         if u not in self.mapping]
+            queue = list(dict.fromkeys(
+                in_flight + list(self.queue)
+                + [u for _, _, u in sorted(self._delayed)]))
+            queue = [u for u in queue if u not in self.mapping]
             return {
-                "queue": queue, "mapping": dict(self.mapping),
+                "queue": queue, "in_flight": in_flight, "mapping": dict(self.mapping),
                 "used_paths": dict(self.used_paths),
                 "css_files": [[u, l] for u, l, _ in self.css_files],
                 "js_files": [[u, l] for u, l, _ in self.js_files],
@@ -2783,9 +2919,13 @@ class AssetDownloader:
             self._completed = int(state.get("completed") or 0)
             # Done files are never re-downloaded; only remaining queue.
             self.seen = set(self.mapping)
-            self.queue = deque(u for u in (state.get("queue") or [])
-                                 if u not in self.mapping)
+            _restore_urls = list(state.get("in_flight") or []) + \
+                list(state.get("queue") or [])
+            self.queue = deque(dict.fromkeys(
+                u for u in _restore_urls if u not in self.mapping))
             self.queued = set(self.queue)
+            self._in_flight_urls = set()
+            self._delayed_protected = {}
             self.css_files = []
             self.js_files = []
             for key, target in (("css_files", self.css_files),
@@ -2858,17 +2998,22 @@ class AssetDownloader:
                              min(4.0, 0.2 * (2 ** min(tries, 5)))
                              + random.uniform(0, 0.2))
                     self._delay_seq += 1
+                    ready_at = time.time() + delay
                     heapq.heappush(self._delayed,
-                                   (time.time() + delay,
-                                    self._delay_seq, url))
+                                   (ready_at, self._delay_seq, url))
+                    if retry_after or _transient_status(exc) in (429, 503):
+                        # Idle scheduler must respect this backoff.
+                        self._delayed_protected[url] = ready_at
                     self.queued.add(url)
                 return "congested" if _is_congestion(exc) else "failure"
             with self._lock:
                 self.failures.append(f"{url} — {exc}")
+            self._note_terminal()
             return "failure"
         if result.content_type in ("text/html", "application/xhtml+xml"):
             with self._lock:
                 self.failures.append(f"{url} — به‌جای فایل، صفحه HTML برگشت؛ رد شد.")
+            self._note_terminal()
             return "failure"
         digest = hashlib.sha256(result.data).hexdigest() if self.options.dedupe else ""
         discovered: list[str] = []
@@ -2879,28 +3024,36 @@ class AssetDownloader:
                     self.mapping[url] = existing
                     self.mapping.setdefault(result.final_url, existing)
                     self.deduped += 1
+                    self._note_terminal()
                     return "success"
             if config.max_files > 0 and \
                     len(self.mapping) + self.reserved_files >= config.max_files:
                 self.cap_skipped += 1
+                self._note_terminal()
                 return "success"
             if config.max_total_bytes > 0 and \
                     self.base_bytes + self.total_bytes + len(result.data) > config.max_total_bytes:
                 self.failures.append(
                     f"{url} — سقف حجم کل ({human_size(config.max_total_bytes)}) پر شد؛ رد شد."
                 )
+                self._note_terminal()
                 return "success"
             local = local_path_for_url(result.final_url, self.main_host, result.content_type)
             if local in self.used_paths and self.used_paths[local] != url:
                 stem, dot, ext = local.rpartition(".")
                 suffix = hashlib.sha1(url.encode()).hexdigest()[:8]
-                local = f"{stem}-{suffix}.{ext}" if dot else f"{local}-{suffix}"
+                candidate = f"{stem}-{suffix}.{ext}" if dot else f"{local}-{suffix}"
+                counter = 2
+                while candidate in self.used_paths and \
+                        self.used_paths[candidate] != url:
+                    candidate = (f"{stem}-{suffix}-{counter}.{ext}" if dot
+                                 else f"{local}-{suffix}-{counter}")
+                    counter += 1
+                local = candidate
+            # Reserve path+bytes only. mapping/content_hashes commit
+            # AFTER the file is durably written (v4.5.5): a checkpoint
+            # taken mid-write must not claim a file that does not exist.
             self.used_paths[local] = url
-            if self.options.dedupe:
-                self.content_hashes[digest] = local
-            self.mapping[url] = local
-            self.mapping.setdefault(result.final_url, local)
-            # Reserve bytes atomically before writing outside the lock.
             self.total_bytes += len(result.data)
         target_path = self.dest_dir / local
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2920,22 +3073,65 @@ class AssetDownloader:
             except (LookupError, UnicodeError):
                 text = result.data.decode("utf-8", errors="replace")
         if is_css:
-            with self._lock:
-                self.css_files.append((result.final_url, local, text))
             discovered = collect_css_assets(text, result.final_url)
-            target_path.write_text(text, encoding="utf-8")
+            payload = text.encode("utf-8")
         elif is_js:
             discovered = scan_js_assets(text, result.final_url)
-            with self._lock:
-                self.js_files.append((result.final_url, local, text))
-            target_path.write_bytes(result.data)
+            payload = result.data
         elif is_manifest:
             discovered = collect_manifest_icons(text, result.final_url)
-            target_path.write_bytes(result.data)
+            payload = result.data
         else:
-            target_path.write_bytes(result.data)
+            payload = result.data
+        tmp_path = target_path.with_name(
+            f".{target_path.name}.tmp-{os.getpid()}-"
+            f"{threading.get_ident()}-{secrets.token_hex(4)}")
+        try:
+            tmp_path.write_bytes(payload)
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            # Roll the reservation back: no mapping, no hash, no bytes.
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._lock:
+                if self.used_paths.get(local) == url:
+                    del self.used_paths[local]
+                self.total_bytes = max(0, self.total_bytes - len(result.data))
+            raise
+        _late_dedupe = False
+        with self._lock:
+            if self.options.dedupe and digest in self.content_hashes \
+                    and self.content_hashes[digest] != local:
+                # A parallel download of identical content committed
+                # first: drop our copy, map to theirs.
+                existing = self.content_hashes[digest]
+                self.mapping[url] = existing
+                self.mapping.setdefault(result.final_url, existing)
+                self.deduped += 1
+                if self.used_paths.get(local) == url:
+                    del self.used_paths[local]
+                self.total_bytes = max(
+                    0, self.total_bytes - len(result.data))
+                _late_dedupe = True
+            else:
+                if self.options.dedupe:
+                    self.content_hashes[digest] = local
+                self.mapping[url] = local
+                self.mapping.setdefault(result.final_url, local)
+                if is_css:
+                    self.css_files.append((result.final_url, local, text))
+                elif is_js:
+                    self.js_files.append((result.final_url, local, text))
+        if _late_dedupe:
+            try:
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if discovered:
             self.enqueue(discovered)
+        self._note_terminal()
         with self._lock:
             self._completed += 1
             completed = self._completed
@@ -2955,9 +3151,11 @@ class AssetDownloader:
         except Exception as exc:  # write errors etc.
             with self._lock:
                 self.failures.append(f"دانلود موازی: {exc}")
+            self._note_terminal()
         finally:
             with self._lock:
                 self._in_flight = max(0, self._in_flight - 1)
+                self._in_flight_urls.discard(url)
             self.limiter.release(host, outcome)
         return outcome
 
@@ -2966,6 +3164,13 @@ class AssetDownloader:
         workers = min(64, max(1, int(getattr(config, "download_workers", 32) or 1)))
         if not self._check_disk():
             return
+        # Tail-stall clock starts at process start, not construction
+        # (page crawl/preflight may take minutes before files start).
+        self._last_progress_time = time.time()
+        self._tail_rotated_at = 0.0
+        with self._lock:
+            self._last_progress_count = \
+                len(set(self.mapping.values())) + self.reserved_files
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="sitecopy-dl") as pool:
             pending = set()
@@ -2991,21 +3196,29 @@ class AssetDownloader:
                 if now - self._last_progress_time >= 60 and \
                         now - self._tail_rotated_at >= 60:
                     with self._lock:
-                        remaining_tail = len(self.queue) + len(self._delayed)
+                        remaining_tail = (len(self.queue) + len(self._delayed)
+                                          + self._in_flight)
                     if remaining_tail:
-                        self._tail_rotated_at = now
+                        _tail_proxy = get_proxy()
                         try:
                             if auto_proxy_active():
-                                rotate_auto_proxy()
+                                rotate_auto_proxy(
+                                    _tail_proxy.identity
+                                    if _tail_proxy else None)
                             elif get_manual_proxy() is None:
                                 activate_auto_proxy(self.main_host, 443)
                         except Exception:
                             pass
+                        finally:
+                            # Stamp AFTER the (possibly ~60s) search, so
+                            # the next stall window is a full 60s.
+                            self._tail_rotated_at = time.time()
                         self._maybe_checkpoint(force=True)
                 with self._lock:
                     # Move due delayed requeues back to the main queue.
                     while self._delayed and self._delayed[0][0] <= now:
                         _, _, due_url = heapq.heappop(self._delayed)
+                        self._delayed_protected.pop(due_url, None)
                         self.queue.append(due_url)
                     # Submit only what each host's adaptive limit allows;
                     # scan past blocked hosts so other hosts keep flowing.
@@ -3027,6 +3240,7 @@ class AssetDownloader:
                             self.queued.discard(url)
                             self.seen.add(url)
                             self._in_flight += 1
+                            self._in_flight_urls.add(url)
                             pending.add(pool.submit(self._run_one, url, host))
                         self.queue = still_queued
                     queue_left = len(self.queue)
@@ -3038,15 +3252,30 @@ class AssetDownloader:
                     if (delayed_left or queue_left) and not self.disk_stopped \
                             and not slots_full:
                         # Never sit idle while retryable files remain:
-                        # pull the earliest delayed batch in now
-                        # (rotation), ignoring its backoff — nothing
-                        # else is running, so waiting helps nobody.
+                        # pull unprotected delayed files in now
+                        # (rotation). Retry-After/congestion backoff is
+                        # RESPECTED (v4.5.5): pulling those instantly
+                        # hot-loops against a rate-limiting origin.
+                        wait_sec = 0.1
                         with self._lock:
                             pulled = 0
+                            held = []
                             while self._delayed and pulled < workers:
-                                _, _, due_url = heapq.heappop(self._delayed)
+                                entry = heapq.heappop(self._delayed)
+                                ready_at, _, due_url = entry
+                                if ready_at > now and \
+                                        self._delayed_protected.get(due_url, 0) > now:
+                                    held.append(entry)
+                                    continue
+                                self._delayed_protected.pop(due_url, None)
                                 self.queue.append(due_url)
                                 pulled += 1
+                            for entry in held:
+                                heapq.heappush(self._delayed, entry)
+                            if not pulled and not self.queue and self._delayed:
+                                wait_sec = min(
+                                    0.5, max(0.05,
+                                             self._delayed[0][0] - now))
                             if not pulled and self.queue:
                                 # Limiter-blocked with nothing in flight
                                 # would deadlock; force one through.
@@ -3058,9 +3287,10 @@ class AssetDownloader:
                                     self.queued.discard(url)
                                     self.seen.add(url)
                                     self._in_flight += 1
+                                    self._in_flight_urls.add(url)
                                     pending.add(pool.submit(
                                         self._run_one, url, host))
-                        time.sleep(0.1)  # rotation floor, not a backoff wait
+                        time.sleep(wait_sec)
                         continue
                     break
                 timeout = 0.25
@@ -3174,11 +3404,16 @@ def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
         _AUTO_PROXY_PROGRESS.reset(progress_token)
 
 
+_INITIAL_MAX_ROTATIONS = 10
+
+
 def _fetch_initial_loop(fetch, start_url, config, connect_progress,
                         auto_proxy_progress, allow_auto_proxy,
                         target_host, target_port, deadline, tried_auto):
     attempt = 0
+    rotations = 0
     while True:
+        _attempt_proxy = get_proxy()
         try:
             return fetch(start_url, config.max_file_bytes)
         except MirrorError as exc:
@@ -3187,21 +3422,33 @@ def _fetch_initial_loop(fetch, start_url, config, connect_progress,
             if not retryable:
                 raise
             # Blocked/refused -> proxy FIRST, before any direct sleep.
-            if allow_auto_proxy and get_manual_proxy() is None \
+            # Deadline + rotation cap (v4.5.5): proxy rotation must not
+            # loop forever past the initial-retry deadline.
+            if rotations < _INITIAL_MAX_ROTATIONS \
+                    and time.time() < deadline \
+                    and allow_auto_proxy and get_manual_proxy() is None \
                     and _AUTO_PROXY_MODE != "off" \
                     and (_is_conn_refused(exc) or _is_congestion(exc)):
                 if auto_proxy_active():
-                    if rotate_auto_proxy():
+                    rotations += 1
+                    if rotate_auto_proxy(
+                            _attempt_proxy.identity
+                            if _attempt_proxy else None):
                         continue
                 elif not tried_auto:
                     tried_auto = True
+                    rotations += 1
                     if activate_auto_proxy(
                             target_host, target_port,
                             progress=auto_proxy_progress):
                         continue
                     # No proxy found -> fall through to direct retry.
-            elif auto_proxy_active() and "پراکسی" in str(exc):
-                if rotate_auto_proxy():
+            elif rotations < _INITIAL_MAX_ROTATIONS \
+                    and time.time() < deadline \
+                    and auto_proxy_active() and "پراکسی" in str(exc):
+                rotations += 1
+                if rotate_auto_proxy(
+                        _attempt_proxy.identity if _attempt_proxy else None):
                     continue
             if time.time() >= deadline:
                 raise
@@ -3376,6 +3623,8 @@ def mirror_site(
     (dest_dir / "index.html").write_text(
         rewrite_html(html_text, final_url, downloader.mapping), encoding="utf-8"
     )
+    # Spool is checkpoint scaffolding, never part of the deliverable.
+    shutil.rmtree(spool_dir, ignore_errors=True)
     stats = postprocess_mirror(dest_dir, options)
     stats["junk_removed"] = junk_removed
     stats["deduped"] = downloader.deduped
@@ -3907,7 +4156,8 @@ def _tree_stats(root: Path) -> tuple[int, int]:
     """(file_count, total_bytes) in one walk (was two rglob+stat passes)."""
     count = total = 0
     for path in root.rglob("*"):
-        if path.is_file():
+        if path.is_file() and "_pages_tmp" not in \
+                path.relative_to(root).parts:
             count += 1
             total += path.stat().st_size
     return count, total
@@ -3926,7 +4176,8 @@ def make_zip(src_dir: Path, zip_path: Path) -> Path:
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
                          compresslevel=1) as archive:
         for path in sorted(src_dir.rglob("*")):
-            if path.is_file():
+            if path.is_file() and "_pages_tmp" not in \
+                    path.relative_to(src_dir).parts:
                 method = (zipfile.ZIP_STORED
                           if path.suffix.lower() in _ZIP_STORED_EXTS
                           else zipfile.ZIP_DEFLATED)
@@ -3956,8 +4207,11 @@ def _copy_tree_parallel(src: Path, dest: Path, workers: int = 16) -> None:
     symlinks are present, preserving its semantics there."""
     files: list[Path] = []
     for path in src.rglob("*"):
+        if "_pages_tmp" in path.relative_to(src).parts:
+            continue
         if path.is_symlink():
             shutil.copytree(src, dest)
+            shutil.rmtree(dest / "_pages_tmp", ignore_errors=True)
             return
         if path.is_dir():
             (dest / path.relative_to(src)).mkdir(parents=True, exist_ok=True)
@@ -4737,6 +4991,8 @@ def cookie_header_for(url: str, cookies_by_domain: dict) -> str:
     best, best_len = "", -1
     for domain, header in (cookies_by_domain or {}).items():
         domain = domain.lower().lstrip(".")
+        if domain in _PUBLIC_SUFFIXES:
+            continue
         if (host == domain or host.endswith("." + domain)) and len(domain) > best_len:
             best, best_len = header, len(domain)
     return best
@@ -4750,12 +5006,25 @@ def store_login_cookie(cookies_by_domain: dict, domain: str, header: str) -> dic
     keeps per-subdomain sessions distinct."""
     cookies = dict(cookies_by_domain or {})
     domain = canonical_host(domain)
+    if not domain or domain in _PUBLIC_SUFFIXES:
+        return cookies  # never store a session on a public suffix
     cookies[domain] = header
     parent = registrable_domain(domain)
     if parent and parent != domain:
         existing = cookies.get(parent)
         if not existing or existing == header:
             cookies[parent] = header
+    return cookies
+
+
+def clear_login_cookies(cookies_by_domain: dict, domain: str) -> dict:
+    """Remove exact host AND its registrable parent entry (the duplicate
+    store_login_cookie saved), plus www variant."""
+    cookies = dict(cookies_by_domain or {})
+    domain = canonical_host((domain or "").lower().lstrip("."))
+    for key in {domain, f"www.{domain}", registrable_domain(domain)}:
+        if key:
+            cookies.pop(key, None)
     return cookies
 
 
@@ -4828,7 +5097,7 @@ def make_cookie_head_fetcher(cookies_by_domain: dict):
             return head_content_length(url)  # public, no credentials
         header = cookie_header_for(url, cookies_by_domain)
         if header and header.startswith("__bearer__:"):
-            return head_content_length(url, auth_header=header[len("__bearer__:"):])
+                        return head_content_length(url, auth_header="Bearer " + header[len("__bearer__:"):])
         return head_content_length(url, cookie_header=header)
     return head
 
@@ -5379,6 +5648,19 @@ def _login_request_curl(method: str, url: str, data: bytes | None,
 def _login_request(method: str, url: str, data: bytes | None,
                    jar: _SimpleCookieJar, referer: str = "",
                    extra_headers: dict | None = None):
+    """Login traffic NEVER uses an auto free proxy (manual PROXY_URL
+    only): credentials/cookies must not transit an untrusted proxy."""
+    token = _BYPASS_AUTO_PROXY.set(True)
+    try:
+        return _login_request_inner(method, url, data, jar, referer,
+                                    extra_headers)
+    finally:
+        _BYPASS_AUTO_PROXY.reset(token)
+
+
+def _login_request_inner(method: str, url: str, data: bytes | None,
+                   jar: _SimpleCookieJar, referer: str = "",
+                   extra_headers: dict | None = None):
     """One request, no redirect following; TLS fallbacks like fetch_url."""
     url = encode_url(url)
     validate_public_url(url)
@@ -5422,10 +5704,24 @@ def _login_follow(method: str, url: str, data: bytes | None,
 
     Returns (final_url, status, html_text, redirected)."""
     current, redirected = encode_url(url), False
+    _origin_host = _url_host_key(current)
     for _ in range(max_redirects + 1):
-        status, location, set_cookies, content_type, raw = _login_request(
-            method, current, data, jar, referer, extra_headers)
-        jar.absorb(set_cookies)
+        if _url_host_key(current) != _origin_host:
+            # Cross-host hop: send no session cookie / auth headers.
+            _saved = jar.cookies
+            jar.cookies = {}
+            try:
+                status, location, set_cookies, content_type, raw = \
+                    _login_request(method, current, data, jar, referer,
+                                   _strip_credential_headers(extra_headers)
+                                   if extra_headers else extra_headers)
+            finally:
+                jar.cookies = _saved
+            set_cookies = []  # foreign host must not plant session cookies
+        else:
+            status, location, set_cookies, content_type, raw = _login_request(
+                method, current, data, jar, referer, extra_headers)
+            jar.absorb(set_cookies)
         if status in (301, 302, 303, 307, 308) and location:
             nxt = encode_url(urllib.parse.urljoin(current, location))
             validate_public_url(nxt)
@@ -5682,6 +5978,12 @@ def _api_success(session: LoginSession, status: int, data: dict) -> LoginResult 
     """Success result if the API response proves login, else None."""
     if status >= 400 or data.get("error"):
         return None
+    if data.get("success") is False or data.get("ok") is False:
+        return None  # explicit failure wins over any cookie change
+    _nested = data.get("data")
+    if isinstance(_nested, dict) and (_nested.get("success") is False
+                                      or _nested.get("ok") is False):
+        return None
     token = ""
     for key in ("access_token", "token", "auth_token", "jwt"):
         value = data.get(key)
@@ -5747,7 +6049,28 @@ def _build_pairs(form: dict, fill: dict) -> list[tuple[str, str]]:
     return pairs
 
 
+def _login_form_rejection(session: LoginSession) -> str:
+    """Persian rejection for unsafe login forms, '' when safe."""
+    form = session.form or {}
+    action_url = form.get("action_url", "")
+    if action_url and session.page_url and \
+            not _same_url_host(action_url, session.page_url):
+        return ("فرم ورود به دامنهٔ دیگه‌ای ارسال می‌شه و برای امنیت "
+                "رمزت قبولش نمی‌کنم ❌ خودت تو مرورگر لاگین کن و کوکی "
+                "رو دستی با /cookies بفرست.")
+    has_password = any(f.get("type") == "password"
+                       for f in form.get("fields", []))
+    if has_password and (form.get("method") or "get").lower() == "get":
+        return ("فرم ورود این سایت رمز رو با GET می‌فرسته (رمز توی آدرس "
+                "می‌مونه) و قبولش نمی‌کنم ❌ خودت تو مرورگر لاگین کن "
+                "و کوکی رو دستی با /cookies بفرست.")
+    return ""
+
+
 def _submit_form(session: LoginSession, pairs: list[tuple[str, str]]):
+    rejection = _login_form_rejection(session)
+    if rejection:
+        raise MirrorError(rejection)
     form = session.form
     action_url = form["action_url"]
     validate_public_url(action_url)
@@ -5879,6 +6202,10 @@ def submit_password(session: LoginSession, username: str,
             or _form_js_driven(session.form, session.page_url)):
         return _submit_password_api(session, username, password)
     form = session.form
+    rejection = _login_form_rejection(session)
+    if rejection:
+        return LoginResult(False, session.domain,
+                           error_kind="unsafe_form", message=rejection)
     pairs = build_login_fields(form, username, password)
     if pairs is None:
         return LoginResult(False, session.domain, error_kind="no_form",
@@ -5975,7 +6302,9 @@ def _submit_phone_api(session: LoginSession, phone: str) -> LoginResult:
     except MirrorError as exc:
         return LoginResult(False, session.domain, error_kind="network",
                            message=f"لاگین نشد ❌\n{exc}")
-    if status < 400 and not data.get("error"):
+    if status < 400 and not data.get("error") \
+            and data.get("success") is not False \
+            and data.get("ok") is not False:
         return LoginResult(False, session.domain, error_kind="needs_otp",
                            needs_otp=True, session=session)
     return LoginResult(False, session.domain, error_kind="bad_phone",
@@ -6232,10 +6561,18 @@ def seo_summary_fa(seo: dict) -> str:
 def _copy_site_tree(site_dir: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for path in sorted(site_dir.rglob("*")):
-        if path.is_file() and path.name not in ("_site-copy-info.txt", "_seo-report.txt"):
+        if path.is_file() and "_pages_tmp" not in \
+                path.relative_to(site_dir).parts and \
+                path.name not in ("_site-copy-info.txt", "_seo-report.txt"):
             target = dest / path.relative_to(site_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+
+
+def _php_single_quote(value: str) -> str:
+    """Escape a value for a PHP single-quoted string literal."""
+    return (str(value).replace("\\", "\\\\").replace("'", "\\'")
+            .replace("\r", " ").replace("\n", " ").replace("\0", ""))
 
 
 def export_wordpress_theme(site_dir: Path, out_dir: Path, theme_name: str = "SiteCopy Theme") -> Path:
@@ -6348,13 +6685,15 @@ def export_wordpress_theme(site_dir: Path, out_dir: Path, theme_name: str = "Sit
         "    wp_enqueue_style('sitecopy-theme', get_stylesheet_uri(), array(), '1.0.0');",
     ]
     for i, css in enumerate(dict.fromkeys(css_files)):
+        css_q = _php_single_quote(css)
         enqueue_lines.append(
-            f"    wp_enqueue_style('sitecopy-site-{i}', get_template_directory_uri() . '/assets/site/{css}',"
-            f" array(), filemtime(get_template_directory() . '/assets/site/{css}'));")
+            f"    wp_enqueue_style('sitecopy-site-{i}', get_template_directory_uri() . '/assets/site/{css_q}',"
+            f" array(), filemtime(get_template_directory() . '/assets/site/{css_q}'));")
     for i, js in enumerate(dict.fromkeys(js_files)):
+        js_q = _php_single_quote(js)
         enqueue_lines.append(
-            f"    wp_enqueue_script('sitecopy-site-{i}', get_template_directory_uri() . '/assets/site/{js}',"
-            f" array(), filemtime(get_template_directory() . '/assets/site/{js}'), true);")
+            f"    wp_enqueue_script('sitecopy-site-{i}', get_template_directory_uri() . '/assets/site/{js_q}',"
+            f" array(), filemtime(get_template_directory() . '/assets/site/{js_q}'), true);")
     (out_dir / "functions.php").write_text(
         "<?php\n"
         "// SiteCopyBot-generated theme setup. See README-fa.txt / docs guide.\n"
@@ -6377,7 +6716,7 @@ def export_wordpress_theme(site_dir: Path, out_dir: Path, theme_name: str = "Sit
         "<!DOCTYPE html>\n<html <?php language_attributes(); ?>>\n<head>\n"
         "<meta charset=\"<?php bloginfo('charset'); ?>\">\n" + head.strip() + "\n"
         "<?php wp_head(); ?>\n</head>\n"
-        f"<body <?php body_class('{copied_body_class}'); ?>>\n"
+        f"<body <?php body_class('{_php_single_quote(copied_body_class)}'); ?>>\n"
         "<?php wp_body_open(); ?>\n", encoding="utf-8")
     (out_dir / "footer.php").write_text(
         "<?php wp_footer(); ?>\n</body>\n</html>\n", encoding="utf-8")
@@ -6672,6 +7011,20 @@ def main_menu_markup() -> dict:
         [{"text": "▶️ ادامه کپی ناتمام", "callback_data": "menu:resume"},
          {"text": "❓ راهنما", "callback_data": "menu:help"}],
     ]}
+
+
+def _keep_job_resumable(job_dir: Path) -> bool:
+    """True when a checkpoint exists: the job must NOT be deleted on
+    error; it stays resumable via /resume (v4.5.5). A 'done' state
+    whose delivery failed is flipped back to incomplete so /resume
+    re-finalizes instead of losing the copy."""
+    state = load_job_state(job_dir)
+    if not state:
+        return False
+    if state.get("status") == "done":
+        state = dict(state, status="incomplete")
+        save_job_state(job_dir, state)
+    return True
 
 
 class TelegramBot:
@@ -7262,7 +7615,7 @@ class TelegramBot:
         if parts[0].lower() == "clear":
             if len(parts) > 1:
                 domain = parts[1].lower().lstrip(".")
-                cookies.pop(domain, None)
+                cookies = clear_login_cookies(cookies, domain)
                 save_cookies(self.cookie_store, user_id, cookies)
                 self.send_message(chat_id, f"کوکی {domain} حذف شد ✅")
             else:
@@ -8068,11 +8421,15 @@ class TelegramBot:
         except PreflightError as exc:
             if not preflight_sent[0]:
                 self.send_message(chat_id, format_preflight_fa(exc.report))
+            kept = _keep_job_resumable(job_dir)
             if progress_id:
                 self.edit_message(
                     chat_id, progress_id,
-                    "کپی به‌خاطر کمبود فضای هاست شروع نشد ❌ گزارش پیش‌بررسی رو بالا فرستادم.")
-            shutil.rmtree(job_dir, ignore_errors=True)
+                    "کپی به‌خاطر کمبود فضای هاست شروع نشد ❌ گزارش پیش‌بررسی رو بالا فرستادم."
+                    + ("\nکپی ناتمام حفظ شد؛ فضا آزاد کن و با /resume ادامه بده."
+                       if kept else ""))
+            if not kept:
+                shutil.rmtree(job_dir, ignore_errors=True)
         except CopyCancelled:
             state = load_job_state(job_dir) or {}
             dl = state.get("downloader") or {}
@@ -8089,12 +8446,21 @@ class TelegramBot:
                 "ادامه بده (/resume) یا همینا رو زیپ کن:",
                 markup)
         except MirrorError as exc:
-            self.send_message(chat_id, f"نشد ❌\n{exc}")
-            shutil.rmtree(job_dir, ignore_errors=True)
+            kept = _keep_job_resumable(job_dir)
+            self.send_message(
+                chat_id, f"نشد ❌\n{exc}"
+                + ("\nکپی ناتمام حفظ شد؛ با /resume ادامه بده." if kept else ""))
+            if not kept:
+                shutil.rmtree(job_dir, ignore_errors=True)
         except Exception as exc:
             print(f"[copy-job] {exc!r}", file=sys.stderr)
-            self.send_message(chat_id, "یه خطای غیرمنتظره پیش اومد ❌ دوباره تلاش کن؛ اگه تکرار شد به صاحب ربات بگو لاگ رو چک کنه.")
-            shutil.rmtree(job_dir, ignore_errors=True)
+            kept = _keep_job_resumable(job_dir)
+            self.send_message(
+                chat_id,
+                "یه خطای غیرمنتظره پیش اومد ❌ دوباره تلاش کن؛ اگه تکرار شد به صاحب ربات بگو لاگ رو چک کنه."
+                + ("\nکپی ناتمام حفظ شد؛ با /resume ادامه بده." if kept else ""))
+            if not kept:
+                shutil.rmtree(job_dir, ignore_errors=True)
         finally:
             # Successful jobs stay on disk until JOB_TTL_HOURS so the FTP
             # upload button keeps working; the cleanup loop removes them.

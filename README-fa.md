@@ -12,7 +12,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](#-شروع-سریع)
 [![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen)](#-شروع-سریع)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-135%20passing-brightgreen)](#-تست‌ها)
+[![Tests](https://img.shields.io/badge/tests-274%20passing-brightgreen)](#-تست‌ها)
 
 فارسی · **[English](README.md)**
 
@@ -300,7 +300,7 @@ HTML/CSS/JS/عکس/فونت/فایل. برای سایت داینامیک از ه
 
 ## 🧪 تست‌ها
 
-۱۲۵ تست آفلاین (فقط فیکسچر، بدون شبکه):
+۲۷۴ تست آفلاین (فقط فیکسچر، بدون شبکه):
 
 ```bash
 python3 -m unittest discover -p "test_*.py"

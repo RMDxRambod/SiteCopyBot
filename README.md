@@ -12,7 +12,7 @@ every page, every subdomain, every asset — *all the way*. 🔥
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-135%20passing-brightgreen)](#tests)
+[![Tests](https://img.shields.io/badge/tests-274%20passing-brightgreen)](#tests)
 
 **[فارسی](README-fa.md)** · English
 
@@ -287,7 +287,7 @@ copy/migrate. This is a migration tool, not a scraper for other people's work.
 
 ## 🧪 Tests
 
-125 offline tests (fixtures only, no network):
+274 offline tests (fixtures only, no network):
 
 ```bash
 python3 -m unittest discover -p "test_*.py"

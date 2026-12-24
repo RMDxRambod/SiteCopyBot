@@ -103,9 +103,11 @@ class PreflightStallTests(unittest.TestCase):
             self.assertIn("preflight", phases)
 
     def test_incomplete_estimate_never_blocks(self):
-        # Tiny free space + unknown sizes: proceed (disk guard backstop).
+        # Unknown sizes alone never block when the known lower bound
+        # fits (disk guard backstop). v4.5.5: a lower bound that
+        # already exceeds free space DOES block (see test_audit455).
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(bot, "disk_free_bytes", return_value=1 * MB):
+                patch.object(bot, "disk_free_bytes", return_value=2048 * MB):
             report = bot.run_preflight(
                 Path(tmp), bot.Config(disk_reserve_bytes=0), pages=602,
                 page_bytes=100 * MB,
