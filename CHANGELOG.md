@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.4.2
+- **Animation/gameplay media fix**: asset URLs inside external JS files and inline scripts (video playlists, sound-button handlers) are now collected and rewritten to the copied local files via a per-page `__SITECOPY_BASE__` prefix, instead of pointing at the original site's root paths (which 404 inside a preview sub-path). Custom `data-*` media attributes (`data-video`, `data-audio`, ...) on any tag are collected and rewritten; bare media filenames in JS resolve next to the script; JS asset scan limit raised to 500.
+- **Junk stripper narrowed**: external scripts are removed only when their URL is a tracker/chat host, and only small inline tracker inits are removed — large inline site scripts that merely mention e.g. "analytics" (animations) survive.
+- 157 tests.
+
 ## v4.4.1
 - **Persian/non-ASCII URL fix**: raw UTF-8 URLs (e.g. WordPress slugs like `/games/وارزون/`, `/category/اخبار/`) no longer fail with `'ascii' codec can't encode characters`. Path, query and fragment are percent-encoded at collection, normalization and every fetch layer (page crawl, assets, HEAD preflight, login, curl fallback, redirects); already-encoded URLs are never double-encoded, and raw vs encoded forms of the same URL dedupe to one.
 - 150 tests.

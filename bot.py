@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.1"
+VERSION = "4.4.2"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -914,6 +914,19 @@ _ATTR_RE = re.compile(
 _SRCSET_RE = re.compile(
     r"""\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE
 )
+_DATA_ATTR_RE = re.compile(
+    r"""\b(data-[\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE
+)
+_ANY_TAG_RE = re.compile(r"<[a-z][\w-]*\b[^>]*>", re.IGNORECASE | re.DOTALL)
+_INLINE_SCRIPT_RE = re.compile(
+    r"(<script\b(?![^>]*\bsrc\s*=)[^>]*>)(.*?)(</script>)",
+    re.IGNORECASE | re.DOTALL,
+)
+_DATA_ASSET_NAMES = {
+    "data-src", "data-original", "data-video", "data-audio", "data-bg",
+    "data-background", "data-poster", "data-image", "data-img", "data-file",
+    "data-media", "data-source", "data-url", "data-href", "data-lazy-src",
+}
 _STYLE_BLOCK_RE = re.compile(r"(<style\b[^>]*>)(.*?)(</style>)", re.IGNORECASE | re.DOTALL)
 _STYLE_ATTR_RE = re.compile(r"""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 _CSS_URL_RE = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)""", re.IGNORECASE)
@@ -951,6 +964,13 @@ def _srcset_urls(value: str) -> list[str]:
             continue
         urls.append(candidate.split()[0])
     return urls
+
+
+def _looks_like_asset_ref(name: str, ref: str) -> bool:
+    if name.lower() in _DATA_ASSET_NAMES:
+        return True
+    path = ref.split("?", 1)[0].split("#", 1)[0]
+    return posixpath.splitext(path)[1].lower() in _JS_ASSET_EXTS | _DOWNLOAD_EXTS
 
 
 def collect_css_assets(css_text: str, base_url: str) -> list[str]:
@@ -1006,6 +1026,20 @@ def collect_html_assets(html_text: str, base_url: str) -> list[str]:
             resolved = _resolve_ref(ref, base_url)
             if resolved:
                 found.append(resolved)
+    # Custom data-* attributes on ANY tag (data-video, data-audio, ...):
+    # animation/gameplay sections often carry media URLs there, not in src.
+    for tag in _ANY_TAG_RE.finditer(html_text):
+        for attr in _DATA_ATTR_RE.finditer(tag.group(0)):
+            ref = next(g for g in attr.groups()[1:] if g is not None)
+            if ref and _looks_like_asset_ref(attr.group(1), ref):
+                resolved = _resolve_ref(ref, base_url)
+                if resolved:
+                    found.append(resolved)
+    # Asset strings inside inline scripts (video playlists, sound handlers).
+    for block in _INLINE_SCRIPT_RE.finditer(html_text):
+        found.extend(scan_js_assets(block.group(2), base_url))
+    # Linked downloadable/media files.
+    found.extend(collect_download_links(html_text, base_url))
     # Keep order, drop duplicates.
     return list(dict.fromkeys(found))
 
@@ -1035,6 +1069,49 @@ def rewrite_css(css_text: str, base_url: str, mapping: dict[str, str], from_dir:
     css_text = _CSS_URL_RE.sub(replace_url, css_text)
     css_text = _CSS_IMPORT_RE.sub(replace_import, css_text)
     return css_text
+
+
+_JS_BASE_EXPR = '(typeof window!=="undefined"&&window.__SITECOPY_BASE__||"./")'
+
+
+def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str]) -> str:
+    """Point asset string literals in JS at the copied local files.
+
+    JS resolves relative URLs against the PAGE, not the script file, and a
+    preview lives under a sub-path, so root-relative strings like
+    "/wp-content/uploads/game.mp4" would 404 in the preview. Rewritten
+    strings become (__SITECOPY_BASE__ + "local/path"); rewrite_html injects
+    __SITECOPY_BASE__ per page (relative prefix back to the mirror root).
+    """
+    parsed_js = urllib.parse.urlparse(js_url)
+    origin = f"{parsed_js.scheme}://{parsed_js.netloc}"
+
+    def repl(match: re.Match) -> str:
+        ref = match.group(1).strip()
+        path_part = ref.split("?", 1)[0].split("#", 1)[0]
+        if posixpath.splitext(path_part)[1].lower() not in _JS_ASSET_EXTS:
+            return match.group(0)
+        if "${" in ref or "*" in ref or "<" in ref or "\\" in ref:
+            return match.group(0)
+        before = js_text[max(0, match.start() - 16):match.start()].rstrip()
+        if before.endswith(("from", "import", "require(")):
+            return match.group(0)
+        after = js_text[match.end():match.end() + 8].lstrip()
+        if after.startswith(":") and before.endswith(("{", ",")):
+            return match.group(0)  # object key, not a URL value
+        candidates = []
+        for cand in (_resolve_ref(ref, js_url),
+                     _resolve_ref("/" + ref.lstrip("/"), origin + "/"),
+                     _resolve_ref(ref, origin + "/")):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            target = mapping.get(cand)
+            if target:
+                return f'({_JS_BASE_EXPR}+{json.dumps(target)})'
+        return match.group(0)
+
+    return _JS_STRING_RE.sub(repl, js_text)
 
 
 def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
@@ -1083,6 +1160,34 @@ def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
 
     html_text = _STYLE_ATTR_RE.sub(replace_style_attr, html_text)
 
+    def replace_data_tag(match: re.Match) -> str:
+        tag_text = match.group(0)
+
+        def replace_data(attr: re.Match) -> str:
+            ref = next(g for g in attr.groups()[1:] if g is not None)
+            if not ref or not _looks_like_asset_ref(attr.group(1), ref):
+                return attr.group(0)
+            resolved = _resolve_ref(ref, base_url)
+            target = _relative_target(mapping, resolved, from_dir) if resolved else None
+            return f'{attr.group(1)}="{target}"' if target else attr.group(0)
+
+        return _DATA_ATTR_RE.sub(replace_data, tag_text)
+
+    html_text = _ANY_TAG_RE.sub(replace_data_tag, html_text)
+    html_text = _INLINE_SCRIPT_RE.sub(
+        lambda m: m.group(1) + rewrite_js_text(m.group(2), base_url, mapping) + m.group(3),
+        html_text,
+    )
+    depth = from_dir.count("/") + 1 if from_dir else 0
+    base_prefix = "../" * depth if depth else "./"
+    shim = f'<script>window.__SITECOPY_BASE__={json.dumps(base_prefix)};</script>'
+    if shim not in html_text:
+        head = re.search(r"<head\b[^>]*>", html_text, re.IGNORECASE)
+        if head:
+            html_text = html_text[:head.end()] + shim + html_text[head.end():]
+        else:
+            html_text = shim + html_text
+
     if page_mapping:
         def replace_anchor(match: re.Match) -> str:
             tag_text = match.group(0)
@@ -1123,7 +1228,7 @@ _PAGE_SKIP_EXTS = _JS_ASSET_EXTS | {".pdf", ".zip", ".xml", ".txt", ".rss", ".at
 _PAGE_SKIP_PATH_PARTS = ("/wp-admin", "/wp-login", "xmlrpc.php", "/feed")
 
 
-def scan_js_assets(js_text: str, js_url: str, limit: int = 60) -> list[str]:
+def scan_js_assets(js_text: str, js_url: str, limit: int = 500) -> list[str]:
     """Find asset-like URL strings inside a JS file (bundler chunks, images...).
 
     Conservative on purpose: quoted strings only, known asset extensions,
@@ -1146,7 +1251,17 @@ def scan_js_assets(js_text: str, js_url: str, limit: int = 60) -> list[str]:
         if ext not in _JS_ASSET_EXTS:
             continue
         if "/" not in ref:
-            continue  # bare filenames are too often junk strings
+            # Bare media filenames (gameplay playlists) resolve next to the
+            # JS file; other bare names are too often junk strings.
+            if ext not in (".mp4", ".webm", ".mp3", ".wav", ".ogg", ".mov"):
+                continue
+            resolved = urllib.parse.urljoin(js_url, ref)
+            parsed = urllib.parse.urlparse(resolved)
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                clean = encode_url(urllib.parse.urlunparse(parsed._replace(fragment="")))
+                if clean not in found:
+                    found.append(clean)
+            continue
         if low.startswith(("http://", "https://")):
             resolved = ref
         elif ref.startswith("//"):
@@ -1448,6 +1563,7 @@ class AssetDownloader:
         self.mapping: dict[str, str] = {}
         self.used_paths: dict[str, str] = {}
         self.css_files: list[tuple[str, str, str]] = []
+        self.js_files: list[tuple[str, str, str]] = []
         self.failures: list[str] = []
         self.total_bytes = 0
         self.base_bytes = 0
@@ -1586,6 +1702,8 @@ class AssetDownloader:
             target_path.write_text(text, encoding="utf-8")
         elif is_js:
             discovered = scan_js_assets(text, result.final_url)
+            with self._lock:
+                self.js_files.append((result.final_url, local, text))
             target_path.write_bytes(result.data)
         elif is_manifest:
             discovered = collect_manifest_icons(text, result.final_url)
@@ -1656,6 +1774,12 @@ class AssetDownloader:
                         pending = set()
                     break
         self._report_progress(force=True)
+
+    def finalize_js(self) -> None:
+        for js_url, local, js_text in self.js_files:
+            rewritten = rewrite_js_text(js_text, js_url, self.mapping)
+            if rewritten != js_text:
+                (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
 
     def finalize_css(self) -> None:
         for css_url, local, css_text in self.css_files:
@@ -1773,6 +1897,7 @@ def mirror_site(
             f"{file_cap_skipped} فایل به‌خاطر سقف تعداد فایل ({config.max_files}) دانلود نشد."
         )
     downloader.finalize_css()
+    downloader.finalize_js()
     (dest_dir / "index.html").write_text(
         rewrite_html(html_text, final_url, downloader.mapping), encoding="utf-8"
     )
@@ -2084,6 +2209,7 @@ def mirror_site_multi(
     if downloader.disk_stopped:
         skipped["disk"] = len(downloader.queue)
     downloader.finalize_css()
+    downloader.finalize_js()
 
     for url, local, spool in page_html:
         html_text = spool.read_text(encoding="utf-8")
@@ -2849,14 +2975,32 @@ def strip_junk_html(html_text: str) -> tuple[str, int]:
             return match.group(0)
         return re.sub(pattern, repl, text, flags=flags)
 
-    html_text = sub(r"<script\b[^>]*>.*?</script>", html_text)
+    def script_repl(match):
+        tag = match.group(0)
+        src = re.search(r"\bsrc\s*=\s*[\"']([^\"']*)", tag, re.IGNORECASE)
+        if src:
+            # External script: junk only when its URL is a tracker/chat host.
+            if is_junk(src.group(1)):
+                removed[0] += 1
+                return "<!-- junk removed by SiteCopyBot -->"
+            return tag
+        # Inline script: only small tracker inits are junk. A large inline
+        # script that merely mentions e.g. "analytics" is site code
+        # (animations, gameplay) and must survive.
+        if len(tag) < 2000 and is_junk(tag):
+            removed[0] += 1
+            return "<!-- junk removed by SiteCopyBot -->"
+        return tag
+
+    html_text = re.sub(r"<script\b[^>]*>.*?</script>", script_repl, html_text,
+                       flags=re.IGNORECASE | re.DOTALL)
     html_text = sub(r"<iframe\b[^>]*>.*?</iframe>", html_text)
     html_text = sub(r"<ins\b[^>]*class=\"[^\"]*adsbygoogle[^\"]*\"[^>]*>.*?</ins>", html_text)
     html_text = sub(
         r"<(?:div|section)\b[^>]*(?:id|class)=\"[^\"]*(?:livechat|chat-widget|"
         r"crisp|intercom|tawk|goftino|raychat)[^\"]*\"[^>]*>.*?</(?:div|section)>",
         html_text)
-    html_text = sub(r"<noscript\b[^>]*>.*?</noscript>", html_text)
+    html_text = sub(r"<noscript\b[^>]*>.*?</noscript>", html_text)  # junk-only via is_junk
     return html_text, removed[0]
 
 
