@@ -31,7 +31,7 @@ class ExhaustiveCapsTests(unittest.TestCase):
         self.assertEqual(config.max_total_bytes, 0)
         self.assertEqual(config.max_file_bytes, 0)
         self.assertEqual(config.download_workers, 32)
-        self.assertEqual(config.page_workers, 16)
+        self.assertEqual(config.page_workers, 12)
         self.assertEqual(bot.MAX_SUBDOMAINS, 0)
         self.assertEqual(bot.MAX_ASSET_QUEUE, 0)
 

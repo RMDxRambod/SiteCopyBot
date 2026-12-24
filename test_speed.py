@@ -24,7 +24,7 @@ class WorkerConfigTests(unittest.TestCase):
     def test_defaults(self):
         config = bot.Config()
         self.assertEqual(config.download_workers, 32)
-        self.assertEqual(config.page_workers, 16)
+        self.assertEqual(config.page_workers, 12)
         self.assertEqual(config.preflight_workers, 32)
 
     def test_legacy_env_defaults_migrate_up(self):

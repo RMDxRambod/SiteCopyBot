@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.6
+- **Adaptive speed (AIMD)**: asset concurrency is now per-host and adaptive instead of fixed 32 workers — starts at 12/host, halves on 429/503/connection-reset, and additively increases after a window of successes up to the `DOWNLOAD_WORKERS` cap (default 32). Subdomains adapt independently. Congested assets go to a delayed requeue heap (max 8, honoring `Retry-After`) instead of sleeping in a worker and blocking the pool; fetch backoff is shorter (0.25s doubling, cap 2s) and honors `Retry-After`. Page crawl workers default 16 -> 12. Progress messages now label the phase (📄 pages / 📦 files). Fixes the v4.4.5 crawl where 32 workers triggered rate-limiting and retry sleeps stalled the asset phase (604 done, 3491 left).
+- 184 tests.
+
 ## v4.4.5
 - **Rate-limit regression fix**: v4.4.3's 32 parallel download workers made rate-limiting hosts answer 429/5xx or reset connections, and every such asset was dropped permanently (live copy: 4147 failures vs 1014 before, files 4664 -> 1687). Fetches now retry transient statuses (408/425/429/500/502/503/504) and connection errors with backoff+jitter (5 attempts), and rate-limited assets requeue up to 3 times after a worker cooldown, adaptively lowering concurrency instead of losing files.
 - 175 tests.

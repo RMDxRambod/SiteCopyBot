@@ -211,8 +211,8 @@ Termux notes:
 | `MAX_TOTAL_MB` | `0` (unlimited) | Max total size per copy |
 | `MAX_FILE_MB` | `0` (unlimited) | Max single file size |
 | `MAX_ASSET_QUEUE` / `MAX_SUBDOMAINS` | `0` (unlimited) | Queued assets / subdomains per copy |
-| `DOWNLOAD_WORKERS` | `32` | Parallel asset downloads (1–64) |
-| `PAGE_WORKERS` | `16` | Parallel page crawl workers (1–64) |
+| `DOWNLOAD_WORKERS` | `32` | Max parallel asset downloads per host (1–64); concurrency adapts automatically (starts 12/host, AIMD) |
+| `PAGE_WORKERS` | `12` | Parallel page crawl workers (1–64) |
 | `DISK_RESERVE_MB` | `500` | Free disk space always kept on the host (`0` disables the guard) |
 | `PREFLIGHT_TIMEOUT_SECONDS` | `60` | Time budget for the pre-download size estimate (HEAD requests) |
 | `PREVIEW_TTL_HOURS` | `2` | Temporary preview lifetime |
