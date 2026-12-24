@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """v4.3.0: exhaustive caps, parallel asset downloads, disk guard.
 
-Real case: example-site.com copy queued 4832 assets after 647 files at
-~40 files/min sequentially; the user asked for caps raised so everything
+Real case: sheltertm.com copy queued 4832 assets after 647 files at
+~40 files/min sequentially; Rambod asked for caps raised so everything
 copies. v4.4: all copy caps unlimited by default (0 = no cap),
 8 parallel downloads, 500 MB disk reserve guard + preflight estimate.
 """
@@ -30,7 +30,8 @@ class ExhaustiveCapsTests(unittest.TestCase):
         self.assertEqual(config.max_files, 0)
         self.assertEqual(config.max_total_bytes, 0)
         self.assertEqual(config.max_file_bytes, 0)
-        self.assertEqual(config.download_workers, 8)
+        self.assertEqual(config.download_workers, 32)
+        self.assertEqual(config.page_workers, 16)
         self.assertEqual(bot.MAX_SUBDOMAINS, 0)
         self.assertEqual(bot.MAX_ASSET_QUEUE, 0)
 
@@ -51,7 +52,7 @@ class ExhaustiveCapsTests(unittest.TestCase):
             config = bot.Config.from_env()
         self.assertEqual(config.max_files, 3001)
         self.assertEqual(config.default_max_pages, 301)
-        self.assertEqual(config.download_workers, 16)
+        self.assertEqual(config.download_workers, 64)
         with patch.dict(os.environ, {"DOWNLOAD_WORKERS": "0"}):
             self.assertEqual(bot.Config.from_env().download_workers, 1)
 

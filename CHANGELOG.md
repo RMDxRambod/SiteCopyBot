@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.4.3
+- **Max speed**: pages now crawl in parallel (`PAGE_WORKERS`, default 16; sitemap/feed discovery is parallel too, page cap counts in-flight pages so it stays exact), asset downloads default to 32 workers (`DOWNLOAD_WORKERS`, up to 64), preflight HEADs default to 32 workers. Old explicit `.env` worker defaults (8/16) migrate up automatically.
+- **Keep-alive connections**: fetches and preflight HEADs reuse per-thread pooled HTTP(S) connections instead of a fresh TCP+TLS handshake per file (stale sockets retry once on a fresh connection; SSRF validation still runs on every URL and redirect hop). DNS answers are cached for 5 minutes.
+- **Faster finishing**: CSS/JS/page rewriting and preview copying run in parallel; ZIP stores already-compressed media (jpg/mp4/woff2/...) instead of deflating it and deflates text at level 1.
+- 166 tests.
+
 ## v4.4.2
 - **Animation/gameplay media fix**: asset URLs inside external JS files and inline scripts (video playlists, sound-button handlers) are now collected and rewritten to the copied local files via a per-page `__SITECOPY_BASE__` prefix, instead of pointing at the original site's root paths (which 404 inside a preview sub-path). Custom `data-*` media attributes (`data-video`, `data-audio`, ...) on any tag are collected and rewritten; bare media filenames in JS resolve next to the script; JS asset scan limit raised to 500.
 - **Junk stripper narrowed**: external scripts are removed only when their URL is a tracker/chat host, and only small inline tracker inits are removed — large inline site scripts that merely mention e.g. "analytics" (animations) survive.

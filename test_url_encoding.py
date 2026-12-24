@@ -98,25 +98,20 @@ class FetchLayerTests(unittest.TestCase):
         seen = []
 
         class FakeResponse:
+            status = 200
+            will_close = False
             headers = {"Content-Length": "123"}
 
-            def __enter__(self):
-                return self
+            def read(self, *args):
+                return b""
 
-            def __exit__(self, *args):
-                return False
+        def fake_pooled(url, method, headers, context, timeout=20):
+            seen.append(url)
+            return ("k",), FakeResponse()
 
-            def geturl(self):
-                return seen[-1]
-
-        class FakeOpener:
-            def open(self, request, timeout=None):
-                seen.append(request.full_url)
-                return FakeResponse()
-
+        bot._DNS_CACHE.clear()
         with patch.object(bot.socket, "getaddrinfo", fake_dns), \
-                patch.object(bot.urllib.request, "build_opener",
-                             return_value=FakeOpener()):
+                patch.object(bot, "_pooled_request", fake_pooled):
             length = bot.head_content_length(
                 "https://example.com/عکس/لوگو.png")
         self.assertEqual(length, 123)

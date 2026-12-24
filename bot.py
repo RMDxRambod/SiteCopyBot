@@ -40,6 +40,7 @@ from __future__ import annotations
 import fnmatch
 import ftplib
 import gzip
+import http.client
 import hashlib
 import html as html_lib
 import ipaddress
@@ -68,7 +69,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.2"
+VERSION = "4.4.3"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -140,6 +141,9 @@ LEGACY_ENV_DEFAULTS = {
     "DEFAULT_MAX_PAGES": {30, 300, 1000},
     "MAX_ASSET_QUEUE": {20000, 60000},
     "MAX_SUBDOMAINS": {50, 100},
+    # v4.4.3 speed: old explicit worker defaults migrate to new faster ones.
+    "DOWNLOAD_WORKERS": {8},
+    "PREFLIGHT_WORKERS": {16},
 }
 
 
@@ -183,13 +187,15 @@ class Config:
     # v3: multi-page copy (0 = unlimited pages)
     default_max_pages: int = 0
     hard_max_pages: int = 0
-    # v4.3: parallel asset downloads + disk-space guard reserve.
-    download_workers: int = 8
+    # v4.3/v4.4.3: parallel asset downloads + disk-space guard reserve.
+    download_workers: int = 32
+    # v4.4.3: parallel page crawl workers.
+    page_workers: int = 16
     disk_reserve_bytes: int = 500 * 1024 * 1024
     # v4.4 preflight: HEAD-based size estimate before asset downloads.
     # 0 timeout disables the estimate (report still sent, all unknown).
     preflight_timeout_seconds: float = 60.0
-    preflight_workers: int = 16
+    preflight_workers: int = 32
     # v3: retained copy jobs (for the FTP-upload button)
     job_ttl_hours: float = 6.0
     # v3: headless browser (screenshots + SPA rendering). Empty = auto-detect.
@@ -272,10 +278,11 @@ class Config:
             max_asset_queue=env_cap("MAX_ASSET_QUEUE"),
             max_subdomains=env_cap("MAX_SUBDOMAINS"),
             default_max_pages=env_cap("DEFAULT_MAX_PAGES"),
-            download_workers=min(16, max(1, env_int("DOWNLOAD_WORKERS", 8))),
+            download_workers=min(64, max(1, env_int_migrated("DOWNLOAD_WORKERS", 32))),
+            page_workers=min(64, max(1, env_int("PAGE_WORKERS", 16))),
             disk_reserve_bytes=max(0, env_int("DISK_RESERVE_MB", 500)) * 1024 * 1024,
             preflight_timeout_seconds=max(0.0, _env_float("PREFLIGHT_TIMEOUT_SECONDS", 60.0)),
-            preflight_workers=min(32, max(1, env_int("PREFLIGHT_WORKERS", 16))),
+            preflight_workers=min(64, max(1, env_int_migrated("PREFLIGHT_WORKERS", 32))),
             job_ttl_hours=max(0.1, _env_float("JOB_TTL_HOURS", 6.0)),
             chrome_bin=os.environ.get("CHROME_BIN", "").strip(),
             enable_screenshots=os.environ.get("ENABLE_SCREENSHOTS", "1").strip().lower()
@@ -436,6 +443,31 @@ def encode_url(url: str) -> str:
         (parsed.scheme.lower(), netloc, path, params, query, fragment))
 
 
+_DNS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_TTL = 300.0
+
+
+def _resolve_public_answers(host: str) -> list[str]:
+    """getaddrinfo with a 5-minute cache: validate_public_url runs on every
+    fetch/redirect hop, and uncached DNS was a per-file round trip."""
+    now = time.time()
+    with _DNS_CACHE_LOCK:
+        hit = _DNS_CACHE.get(host)
+        if hit and hit[0] > now:
+            return list(hit[1])
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise MirrorError(f"دامنه پیدا نشد: {host}")
+    answers = sorted({info[4][0] for info in infos})
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_CACHE) > 512:
+            _DNS_CACHE.clear()
+        _DNS_CACHE[host] = (now + _DNS_CACHE_TTL, answers)
+    return answers
+
+
 def validate_public_url(url: str) -> urllib.parse.ParseResult:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -458,11 +490,7 @@ def validate_public_url(url: str) -> urllib.parse.ParseResult:
         ipaddress.ip_address(host)
         answers = [host]
     except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-        except socket.gaierror:
-            raise MirrorError(f"دامنه پیدا نشد: {host}")
-        answers = sorted({info[4][0] for info in infos})
+        answers = _resolve_public_answers(host)
     if not answers or not all(_ip_is_public(ip) for ip in answers):
         raise MirrorError("این آدرس به شبکه داخلی اشاره می‌کند و قبول نمی‌شود.")
     return parsed
@@ -483,6 +511,84 @@ class FetchResult:
     data: bytes
 
 
+# v4.4.3: per-thread keep-alive connection pool. Before this, every file
+# paid a fresh TCP+TLS handshake through urllib; with thousands of assets
+# that handshake dominated. Connections are thread-local (http.client is
+# not thread-safe), keyed by scheme/host/port/TLS-profile, capped per
+# thread, dropped on Connection: close / errors / oversize bodies, and a
+# stale pooled connection is retried once on a fresh socket (GET is
+# idempotent). SSRF validation still runs on the URL and every redirect.
+_CONN_LOCAL = threading.local()
+_CONN_POOL_MAX = 32
+
+
+def _conn_pool() -> dict:
+    pool = getattr(_CONN_LOCAL, "pool", None)
+    if pool is None:
+        pool = {}
+        _CONN_LOCAL.pool = pool
+    return pool
+
+
+def _drop_conn(key) -> None:
+    conn = _conn_pool().pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _get_conn(scheme: str, host: str, port: int,
+              context: ssl.SSLContext | None, timeout: float = 20):
+    key = (scheme, host, port, id(context) if context is not None else 0)
+    pool = _conn_pool()
+    conn = pool.get(key)
+    if conn is not None:
+        return key, conn, True
+    if len(pool) >= _CONN_POOL_MAX:
+        _drop_conn(next(iter(pool)))
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(
+            host, port, timeout=timeout,
+            context=context or ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    pool[key] = conn
+    return key, conn, False
+
+
+def _pooled_request(url: str, method: str, headers: dict,
+                    context: ssl.SSLContext | None, timeout: float = 20):
+    """One request on a pooled connection -> (key, response).
+
+    Retries once with a fresh connection when a reused socket turns out
+    stale (server closed it between requests)."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.params:
+        target += ";" + parsed.params
+    if parsed.query:
+        target += "?" + parsed.query
+    for attempt in (0, 1):
+        key, conn, reused = _get_conn(scheme, host, port, context, timeout)
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, target, headers=headers)
+            return key, conn.getresponse()
+        except (http.client.RemoteDisconnected, ConnectionResetError,
+                BrokenPipeError, http.client.BadStatusLine):
+            _drop_conn(key)
+            if not reused or attempt:
+                raise
+    raise MirrorError("اتصال به سایت نشد.")  # pragma: no cover
+
+
 def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None,
                         cookie_header: str = "", auth_header: str = "") -> FetchResult:
     url = encode_url(url)
@@ -490,20 +596,47 @@ def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/css,*/*;q=0.8",
         "Accept-Encoding": "gzip",
+        "Connection": "keep-alive",
     }
     if cookie_header:
         headers["Cookie"] = cookie_header
     if auth_header:
         headers["Authorization"] = auth_header
-    request = urllib.request.Request(url, headers=headers)
-    handlers: list = [_ValidatingRedirectHandler()]
-    if context is not None:
-        handlers.append(urllib.request.HTTPSHandler(context=context))
-    opener = urllib.request.build_opener(*handlers)
-    with opener.open(request, timeout=20) as response:
-        final_url = encode_url(response.geturl())
-        validate_public_url(final_url)
-        raw = response.read(max_bytes + 1) if max_bytes > 0 else response.read()
+    current = url
+    for _ in range(11):
+        validate_public_url(current)
+        key, response = _pooled_request(current, "GET", headers, context)
+        status = response.status
+        if status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+            location = encode_url(urllib.parse.urljoin(
+                current, response.headers["Location"]))
+            # Drain small redirect bodies so the socket stays reusable.
+            try:
+                if int(response.headers.get("Content-Length") or 0) <= 65536:
+                    response.read()
+                else:
+                    _drop_conn(key)
+            except Exception:
+                _drop_conn(key)
+            if response.will_close:
+                _drop_conn(key)
+            current = location
+            continue
+        if status >= 400:
+            try:
+                response.read(65536)
+            except Exception:
+                pass
+            _drop_conn(key)
+            raise urllib.error.HTTPError(
+                current, status, response.reason, response.headers, None)
+        try:
+            raw = response.read(max_bytes + 1) if max_bytes > 0 else response.read()
+        except Exception:
+            _drop_conn(key)
+            raise
+        if response.will_close or (max_bytes > 0 and len(raw) > max_bytes):
+            _drop_conn(key)
         if max_bytes > 0 and len(raw) > max_bytes:
             raise MirrorError(f"فایل بزرگ‌تر از سقف مجاز است ({human_size(max_bytes)}).")
         if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
@@ -512,8 +645,9 @@ def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None
                 raise MirrorError(f"فایل بزرگ‌تر از سقف مجاز است ({human_size(max_bytes)}).")
         content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         charset = response.headers.get_content_charset() or "utf-8"
-        return FetchResult(final_url, content_type, charset, raw)
-
+        validate_public_url(current)
+        return FetchResult(current, content_type, charset, raw)
+    raise MirrorError("سایت بیش از حد ریدایرکت می‌کند.")
 
 def _tls12_context() -> ssl.SSLContext:
     """TLS 1.2-only context: some servers/middleboxes reject a TLS 1.3 hello."""
@@ -658,7 +792,9 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
             raise
         except urllib.error.HTTPError as exc:
             raise MirrorError(f"سایت پاسخ {exc.code} داد.")
-        except (urllib.error.URLError, TimeoutError, socket.timeout, ssl.SSLError) as exc:
+        except (urllib.error.URLError, TimeoutError, socket.timeout,
+                ssl.SSLError, ConnectionError, http.client.HTTPException,
+                OSError) as exc:
             if _is_ssl_error(exc):
                 last_ssl_error = exc
                 continue  # try the next TLS profile
@@ -694,49 +830,83 @@ class PreflightError(MirrorError):
 
 def head_content_length(url: str, cookie_header: str = "",
                         auth_header: str = "", timeout: float = 5.0) -> int | None:
-    """Content-Length via HEAD (Range GET fallback); None when unknown."""
+    """Content-Length via HEAD (Range GET fallback); None when unknown.
+
+    v4.4.3: runs on the keep-alive pool, so preflight HEADs to the same
+    host reuse one TLS connection per worker thread."""
     url = encode_url(url)
     try:
         validate_public_url(url)
     except MirrorError:
         return None
-    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity",
+               "Connection": "keep-alive"}
     if cookie_header:
         headers["Cookie"] = cookie_header
     if auth_header:
         headers["Authorization"] = auth_header
-    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
+
+    def request(method: str, extra: dict | None = None):
+        current = url
+        hdrs = dict(headers, **(extra or {}))
+        for _ in range(6):
+            validate_public_url(current)
+            key, response = _pooled_request(current, method, hdrs, None,
+                                            timeout=timeout)
+            if response.status in (301, 302, 303, 307, 308) and \
+                    response.headers.get("Location"):
+                current = encode_url(urllib.parse.urljoin(
+                    current, response.headers["Location"]))
+                try:
+                    response.read(65536)
+                except Exception:
+                    _drop_conn(key)
+                if response.will_close:
+                    _drop_conn(key)
+                continue
+            return key, response
+        return None, None
+
     try:
-        request = urllib.request.Request(url, headers=headers, method="HEAD")
-        with opener.open(request, timeout=timeout) as response:
-            validate_public_url(encode_url(response.geturl()))
-            length = response.headers.get("Content-Length")
+        key, response = request("HEAD")
+        if response is None:
+            return None
+        status = response.status
+        length = response.headers.get("Content-Length")
+        try:
+            response.read()
+        except Exception:
+            _drop_conn(key)
+        if response.will_close:
+            _drop_conn(key)
+        if status < 400:
             return int(length) if length and length.isdigit() else None
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (405, 501):
+        if status not in (405, 501):
             return None
     except Exception:
         return None
     # HEAD not supported: 1-byte Range GET, total from Content-Range.
     try:
-        range_headers = dict(headers, Range="bytes=0-0")
-        request = urllib.request.Request(url, headers=range_headers)
-        with opener.open(request, timeout=timeout) as response:
-            validate_public_url(encode_url(response.geturl()))
-            response.read(1)
-            content_range = response.headers.get("Content-Range") or ""
-            match = re.search(r"/(\d+)\s*$", content_range)
-            if match:
-                return int(match.group(1))
-            if response.status == 200:
-                length = response.headers.get("Content-Length")
-                return int(length) if length and length.isdigit() else None
+        key, response = request("GET", {"Range": "bytes=0-0"})
+        if response is None or response.status >= 400:
+            if response is not None:
+                _drop_conn(key)
+            return None
+        content_range = response.headers.get("Content-Range") or ""
+        length = response.headers.get("Content-Length")
+        status = response.status
+        response.read(1)
+        _drop_conn(key)  # body not drained; do not reuse
+        match = re.search(r"/(\d+)\s*$", content_range)
+        if match:
+            return int(match.group(1))
+        if status == 200:
+            return int(length) if length and length.isdigit() else None
     except Exception:
         return None
     return None
 
-
-def estimate_asset_sizes(urls, head_fetcher, workers: int = 16,
+def estimate_asset_sizes(urls, head_fetcher, workers: int = 32,
                          deadline_seconds: float = 60.0) -> tuple[int, int, int]:
     """(known_bytes, known_count, unknown_count) via parallel HEADs.
 
@@ -748,7 +918,7 @@ def estimate_asset_sizes(urls, head_fetcher, workers: int = 16,
         return 0, 0, 0
     if head_fetcher is None or deadline_seconds <= 0:
         return 0, 0, len(urls)
-    workers = min(32, max(1, int(workers or 1)))
+    workers = min(64, max(1, int(workers or 1)))
     deadline = time.time() + deadline_seconds
     known_bytes = known = 0
     index = 0
@@ -1538,8 +1708,8 @@ MAX_ASSET_QUEUE = 0  # v4.4: 0 = unlimited queued asset URLs
 class AssetDownloader:
     """Shared asset queue for single-page and multi-page mirrors.
 
-    Downloads each asset once (v4.3: in parallel, DOWNLOAD_WORKERS threads,
-    default 8), rewrites CSS at the end, scans JS files and web manifests
+    Downloads each asset once (v4.3/v4.4.3: in parallel,
+    DOWNLOAD_WORKERS threads, default 32), rewrites CSS at the end, scans JS files and web manifests
     for more assets. Page bytes/files are accounted through base_bytes /
     reserved_files so caps cover the whole copy. All shared state is
     lock-guarded; file-count and total-bytes caps are reserved atomically
@@ -1725,7 +1895,7 @@ class AssetDownloader:
 
     def process(self) -> None:
         config = self.config
-        workers = min(16, max(1, int(getattr(config, "download_workers", 8) or 1)))
+        workers = min(64, max(1, int(getattr(config, "download_workers", 32) or 1)))
         if not self._check_disk():
             return
         if workers == 1:
@@ -1776,16 +1946,33 @@ class AssetDownloader:
         self._report_progress(force=True)
 
     def finalize_js(self) -> None:
-        for js_url, local, js_text in self.js_files:
+        # v4.4.3: parallel rewrite (mapping is read-only here).
+        def one(item):
+            js_url, local, js_text = item
             rewritten = rewrite_js_text(js_text, js_url, self.mapping)
             if rewritten != js_text:
                 (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
+        if len(self.js_files) > 8:
+            with ThreadPoolExecutor(max_workers=16,
+                                    thread_name_prefix="sitecopy-fin") as pool:
+                list(pool.map(one, self.js_files))
+        else:
+            for item in self.js_files:
+                one(item)
 
     def finalize_css(self) -> None:
-        for css_url, local, css_text in self.css_files:
+        def one(item):
+            css_url, local, css_text = item
             from_dir = posixpath.dirname(local)
             rewritten = rewrite_css(css_text, css_url, self.mapping, from_dir)
             (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
+        if len(self.css_files) > 8:
+            with ThreadPoolExecutor(max_workers=16,
+                                    thread_name_prefix="sitecopy-fin") as pool:
+                list(pool.map(one, self.css_files))
+        else:
+            for item in self.css_files:
+                one(item)
 
 
 
@@ -1907,8 +2094,8 @@ def mirror_site(
     stats["skipped"] = {"cap": file_cap_skipped, "page_cap": 0,
                         "file_cap": file_cap_skipped, "too_large": 0,
                         "failed": 0, "subdomain_cap": 0}
-    total_bytes = sum(f.stat().st_size for f in dest_dir.rglob("*") if f.is_file())
-    file_count = sum(1 for f in dest_dir.rglob("*") if f.is_file()) + 2
+    _files, total_bytes = _tree_stats(dest_dir)
+    file_count = _files + 2
     seo = analyze_seo(html_text, final_url, file_count, total_bytes,
                       downloader.requests + 1)
     (dest_dir / "_seo-report.txt").write_text(format_seo_report(seo), encoding="utf-8")
@@ -2062,7 +2249,8 @@ def mirror_site_multi(
             except Exception:
                 pass
 
-    def add_page(url: str, html_text: str, byte_count: int, force_index: bool = False) -> None:
+    def add_page(url: str, html_text: str, byte_count: int, force_index: bool = False,
+                 assets=None, download_links=None) -> None:
         nonlocal page_bytes
         local = "index.html" if force_index else page_local_path_for(url, main_host)
         if local in used_page_paths and used_page_paths[local] != url:
@@ -2078,12 +2266,18 @@ def mirror_site_multi(
         host = canonical_host(urllib.parse.urlparse(url).hostname or "")
         host_pages[host] = host_pages.get(host, 0) + 1
         page_bytes += byte_count
-        downloader.enqueue(collect_html_assets(html_text, url))
-        downloader.enqueue(collect_download_links(html_text, url))
+        downloader.enqueue(
+            assets if assets is not None
+            else collect_html_assets(html_text, url))
+        downloader.enqueue(
+            download_links if download_links is not None
+            else collect_download_links(html_text, url))
         maybe_page_progress()
 
     page_queue: deque[tuple[str, int]] = deque()
     queued_pages: set[str] = {start_normalized}
+    # v4.4.3: sitemap/feed discovery runs as pool tasks too, not inline.
+    discovery_queue: deque[tuple] = deque()
 
     def enqueue_page(link: str, depth: int) -> None:
         if link in queued_pages or url_excluded(link, options.exclude_patterns):
@@ -2098,83 +2292,146 @@ def mirror_site_multi(
         queued_pages.add(link)
         page_queue.append((link, depth))
 
-    def enqueue_links(html_text: str, base_url: str, depth: int) -> None:
-        for link in collect_page_links(html_text, base_url, main_host):
+    def enqueue_links(html_text: str, base_url: str, depth: int,
+                      links=None, feed_urls=None) -> None:
+        for link in (links if links is not None
+                     else collect_page_links(html_text, base_url, main_host)):
             enqueue_page(link, depth)
         # RSS/Atom feeds linked from this page -> their item pages.
-        for feed_url in collect_feed_urls(html_text, base_url):
+        for feed_url in (feed_urls if feed_urls is not None
+                         else collect_feed_urls(html_text, base_url)):
             if feed_url in feeds_checked:
                 continue
             feeds_checked.add(feed_url)
-            for page in _discover_feed_pages(fetch, feed_url, main_host, config):
-                enqueue_page(page, depth)
+            discovery_queue.append(("feed", feed_url, depth))
+
+    def prepare_page(url: str) -> dict:
+        """Worker-thread half of a page fetch: network + parse/collect.
+        All shared-state mutation happens back on the main thread."""
+        try:
+            result = fetch(url, config.max_file_bytes)
+        except Exception as exc:
+            return {"url": url, "error": str(exc)}
+        if result.content_type and result.content_type not in (
+            "text/html", "application/xhtml+xml", "text/plain", "",
+        ):
+            return {"url": url, "error": "صفحه HTML نیست؛ رد شد."}
+        if not same_site_host(
+                urllib.parse.urlparse(result.final_url).hostname or "", main_host):
+            return {"url": url, "error": "به دامنه دیگری منتقل شد؛ رد شد."}
+        html_text = _decode_html(result)
+        if "<html" not in html_text.lower() and "<!doctype" not in html_text.lower():
+            return {"url": url, "error": "محتوای HTML نیست؛ رد شد."}
+        removed = 0
+        if options.strip_junk:
+            html_text, removed = strip_junk_html(html_text)
+        return {
+            "url": url,
+            "final_url": normalize_page_url(result.final_url),
+            "raw_final_url": result.final_url,
+            "html": html_text,
+            "bytes": len(result.data),
+            "junk_removed": removed,
+            "assets": collect_html_assets(html_text, result.final_url),
+            "download_links": collect_download_links(html_text, result.final_url),
+            "links": collect_page_links(html_text, result.final_url, main_host),
+            "feed_urls": collect_feed_urls(html_text, result.final_url),
+        }
 
     add_page(start_normalized, start_html, start_bytes, force_index=True)
     enqueue_links(start_html, final_url, 1)
     sitemap_checked.add(main_canonical)
-    for sitemap_page in _discover_sitemap_pages(
-            fetch, final_url, main_host, config, robots=True):
-        enqueue_page(sitemap_page, 1)
+    discovery_queue.append(("sitemap", final_url, 1, True))
 
-    while page_queue and (max_pages == 0 or len(page_html) < max_pages):
-        url, depth = page_queue.popleft()
-        if options.max_depth is not None and depth > options.max_depth:
-            continue
-        if url in pages:
-            continue
-        try:
-            result = fetch(url, config.max_file_bytes)
-        except Exception as exc:
-            failures.append(f"{url} — {exc}")
-            skipped["failed"] += 1
-            continue
-        if result.content_type and result.content_type not in (
-            "text/html", "application/xhtml+xml", "text/plain", "",
-        ):
-            failures.append(f"{url} — صفحه HTML نیست؛ رد شد.")
-            skipped["failed"] += 1
-            continue
-        final_page_url = normalize_page_url(result.final_url)
-        if not same_site_host(
-                urllib.parse.urlparse(result.final_url).hostname or "", main_host):
-            failures.append(f"{url} — به دامنه دیگری منتقل شد؛ رد شد.")
-            skipped["failed"] += 1
-            continue
-        if final_page_url in pages:
-            pages[url] = pages[final_page_url]
-            continue
-        html_text = _decode_html(result)
-        if "<html" not in html_text.lower() and "<!doctype" not in html_text.lower():
-            failures.append(f"{url} — محتوای HTML نیست؛ رد شد.")
-            skipped["failed"] += 1
-            continue
-        if options.strip_junk:
-            html_text, removed = strip_junk_html(html_text)
-            junk_removed[0] += removed
-        if config.max_total_bytes > 0 and \
-                page_bytes + downloader.total_bytes + len(result.data) > config.max_total_bytes:
-            failures.append(f"{url} — سقف حجم کل پر شد؛ رد شد.")
-            skipped["too_large"] += 1
-            continue
-        add_page(final_page_url, html_text, len(result.data))
-        if url != final_page_url:
-            pages[url] = pages[final_page_url]
-        # First page seen on a subdomain: also try its sitemap.xml.
-        page_host = canonical_host(
-            urllib.parse.urlparse(result.final_url).hostname or "")
-        if page_host not in sitemap_checked and (max_pages == 0 or len(page_html) < max_pages):
-            sitemap_checked.add(page_host)
-            for sitemap_page in _discover_sitemap_pages(
-                    fetch, result.final_url, main_host, config):
-                enqueue_page(sitemap_page, depth + 1)
-        if options.max_depth is None or depth < options.max_depth:
-            enqueue_links(html_text, result.final_url, depth + 1)
-        # Page-priority crawl (v4.2.2): assets are only enqueued while
-        # pages crawl and downloaded afterwards, so the file cap can
-        # never starve page discovery/crawling.
-        if progress:
-            progress(len(set(pages.values())), len(page_queue))
-        maybe_page_progress()
+    page_workers = min(64, max(1, int(
+        getattr(config, "page_workers", 16) or 1)))
+    with ThreadPoolExecutor(max_workers=page_workers,
+                            thread_name_prefix="sitecopy-page") as pool:
+        pending: dict = {}          # future -> (kind, url, depth)
+        pending_pages = 0
+        while True:
+            # Discovery first (it feeds the page queue), then pages up to
+            # the worker count and the page cap (in-flight pages count
+            # against the cap so parallel workers cannot overshoot it).
+            while discovery_queue and len(pending) < page_workers:
+                task = discovery_queue.popleft()
+                if task[0] == "sitemap":
+                    _, root_url, depth, robots = task
+                    fut = pool.submit(_discover_sitemap_pages, fetch,
+                                      root_url, main_host, config, robots)
+                    pending[fut] = ("sitemap", root_url, depth)
+                else:
+                    _, feed_url, depth = task
+                    fut = pool.submit(_discover_feed_pages, fetch,
+                                      feed_url, main_host, config)
+                    pending[fut] = ("feed", feed_url, depth)
+            while page_queue and len(pending) < page_workers and \
+                    (max_pages == 0
+                     or len(page_html) + pending_pages < max_pages):
+                url, depth = page_queue.popleft()
+                if options.max_depth is not None and depth > options.max_depth:
+                    continue
+                if url in pages:
+                    continue
+                fut = pool.submit(prepare_page, url)
+                pending[fut] = ("page", url, depth)
+                pending_pages += 1
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                kind, url, depth = pending.pop(fut)
+                if kind in ("sitemap", "feed"):
+                    try:
+                        found = fut.result()
+                    except Exception:
+                        found = []
+                    for page in found:
+                        enqueue_page(page, depth)
+                    continue
+                pending_pages -= 1
+                try:
+                    prep = fut.result()
+                except Exception as exc:  # prepare_page guards itself
+                    prep = {"url": url, "error": str(exc)}
+                if "error" in prep:
+                    failures.append(f"{url} — {prep['error']}")
+                    skipped["failed"] += 1
+                    continue
+                final_page_url = prep["final_url"]
+                if final_page_url in pages:
+                    pages[url] = pages[final_page_url]
+                    continue
+                if config.max_total_bytes > 0 and \
+                        page_bytes + downloader.total_bytes + prep["bytes"] \
+                        > config.max_total_bytes:
+                    failures.append(f"{url} — سقف حجم کل پر شد؛ رد شد.")
+                    skipped["too_large"] += 1
+                    continue
+                junk_removed[0] += prep["junk_removed"]
+                add_page(final_page_url, prep["html"], prep["bytes"],
+                         assets=prep["assets"],
+                         download_links=prep["download_links"])
+                if url != final_page_url:
+                    pages[url] = pages[final_page_url]
+                # First page seen on a subdomain: also try its sitemap.xml.
+                page_host = canonical_host(
+                    urllib.parse.urlparse(prep["raw_final_url"]).hostname or "")
+                if page_host not in sitemap_checked and \
+                        (max_pages == 0 or len(page_html) < max_pages):
+                    sitemap_checked.add(page_host)
+                    discovery_queue.append(
+                        ("sitemap", prep["raw_final_url"], depth + 1, False))
+                if options.max_depth is None or depth < options.max_depth:
+                    enqueue_links(prep["html"], prep["raw_final_url"],
+                                  depth + 1, links=prep["links"],
+                                  feed_urls=prep["feed_urls"])
+                # Page-priority crawl (v4.2.2): assets are only enqueued
+                # while pages crawl and downloaded afterwards, so the
+                # file cap can never starve page discovery/crawling.
+                if progress:
+                    progress(len(set(pages.values())), len(page_queue))
+                maybe_page_progress()
 
     if page_queue and max_pages > 0 and len(page_html) >= max_pages:
         skipped["page_cap"] += len(page_queue)
@@ -2211,16 +2468,24 @@ def mirror_site_multi(
     downloader.finalize_css()
     downloader.finalize_js()
 
-    for url, local, spool in page_html:
+    def _rewrite_page(item) -> None:
+        url, local, spool = item
         html_text = spool.read_text(encoding="utf-8")
-        from_dir = posixpath.dirname(local)
         rewritten = rewrite_html(
             html_text, url, downloader.mapping,
-            from_dir=from_dir, page_mapping=pages,
+            from_dir=posixpath.dirname(local), page_mapping=pages,
         )
         target = dest_dir / local
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(rewritten, encoding="utf-8")
+
+    if len(page_html) > 8:
+        with ThreadPoolExecutor(max_workers=16,
+                                thread_name_prefix="sitecopy-rw") as pool:
+            list(pool.map(_rewrite_page, page_html))
+    else:
+        for item in page_html:
+            _rewrite_page(item)
     shutil.rmtree(spool_dir, ignore_errors=True)
 
     stats = postprocess_mirror(dest_dir, options)
@@ -2231,8 +2496,8 @@ def mirror_site_multi(
     stats["max_pages"] = max_pages
     stats["preflight"] = preflight_report
     page_count = len(page_html)
-    total_bytes = sum(f.stat().st_size for f in dest_dir.rglob("*") if f.is_file())
-    file_count = sum(1 for f in dest_dir.rglob("*") if f.is_file()) + 2
+    _files, total_bytes = _tree_stats(dest_dir)
+    file_count = _files + 2
     seo = analyze_seo(start_html, final_url, file_count, total_bytes,
                       downloader.requests + page_count)
     (dest_dir / "_seo-report.txt").write_text(format_seo_report(seo), encoding="utf-8")
@@ -2256,11 +2521,35 @@ def mirror_site_multi(
     )
 
 
+def _tree_stats(root: Path) -> tuple[int, int]:
+    """(file_count, total_bytes) in one walk (was two rglob+stat passes)."""
+    count = total = 0
+    for path in root.rglob("*"):
+        if path.is_file():
+            count += 1
+            total += path.stat().st_size
+    return count, total
+
+
+# Already-compressed formats: storing them is far faster than deflating
+# and barely larger; text/code still deflates (level 1 = fast).
+_ZIP_STORED_EXTS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".ico",
+    ".mp4", ".webm", ".mov", ".mp3", ".ogg", ".wav", ".m4a",
+    ".woff", ".woff2", ".zip", ".gz", ".pdf", ".br",
+}
+
+
 def make_zip(src_dir: Path, zip_path: Path) -> Path:
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
+                         compresslevel=1) as archive:
         for path in sorted(src_dir.rglob("*")):
             if path.is_file():
-                archive.write(path, path.relative_to(src_dir).as_posix())
+                method = (zipfile.ZIP_STORED
+                          if path.suffix.lower() in _ZIP_STORED_EXTS
+                          else zipfile.ZIP_DEFLATED)
+                archive.write(path, path.relative_to(src_dir).as_posix(),
+                              compress_type=method)
     return zip_path
 
 
@@ -2279,6 +2568,33 @@ document.addEventListener('submit', function (e) {
 """
 
 
+def _copy_tree_parallel(src: Path, dest: Path, workers: int = 16) -> None:
+    """copytree with parallel file copies (thousands of small files on a
+    shared host copy far faster 16-at-a-time). Falls back to copytree if
+    symlinks are present, preserving its semantics there."""
+    files: list[Path] = []
+    for path in src.rglob("*"):
+        if path.is_symlink():
+            shutil.copytree(src, dest)
+            return
+        if path.is_dir():
+            (dest / path.relative_to(src)).mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            files.append(path)
+    dest.mkdir(parents=True, exist_ok=True)
+    if len(files) <= 32:
+        for path in files:
+            shutil.copy2(path, dest / path.relative_to(src))
+        return
+    def one(path: Path) -> None:
+        target = dest / path.relative_to(src)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="sitecopy-copy") as pool:
+        list(pool.map(one, files))
+
+
 def create_preview(mirror_dir: Path, config: Config) -> tuple[str, str]:
     config.preview_dir.mkdir(parents=True, exist_ok=True)
     # Preview copies the whole mirror again: need its size + reserve free.
@@ -2287,7 +2603,7 @@ def create_preview(mirror_dir: Path, config: Config) -> tuple[str, str]:
                       what="ساختن پیش‌نمایش (کپی دوم کل سایت)")
     token = secrets.token_urlsafe(12).replace("-", "_")
     dest = config.preview_dir / token
-    shutil.copytree(mirror_dir, dest)
+    _copy_tree_parallel(mirror_dir, dest)
     index = dest / "index.html"
     if index.exists():
         text = index.read_text(encoding="utf-8", errors="ignore")
