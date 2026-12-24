@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.5.1
+- **Proxy support (`PROXY_URL`)**: optional proxy for **site fetching only** (Telegram never uses it), set in `.env` only — `socks5://[user:pass@]host:port` (stdlib SOCKS5 handshake, domain-name CONNECT = remote DNS) or `http://[user:pass@]host:port` (HTTP CONNECT tunnel). Covers pooled page/asset downloads, preflight HEAD, auto-login, the curl fallback (`--proxy` via 0600 config, never argv) and headless Chrome (`--proxy-server`, host:port only). For when the origin blocks/rate-limits the host IP («کانفیگ بدیم به سایت؟»). The proxy is user-configured/trusted; target URLs are still SSRF-validated (public http/https, ports 80/443) on every hop, and TLS still verifies against the real site. New `/proxy` command shows masked status (password never echoed); changing the proxy is `.env` + restart only.
+- 223 tests.
+
+## v4.5.0
+- **Connection-refused resilience (errno 111)**: after heavy crawling the origin temporarily refused the host IP and the copy died at start («اتصال به سایت نشد: [Errno 111] Connection refused»). Refusal is now classified retryable/congestion everywhere (errno 111, `ConnectionRefusedError`, curl `(7) Failed to connect`), rotates all TLS profiles (default/TLS1.2/legacy), falls back to host curl, and the **initial page retries with backoff for ~2.5 minutes** (2s→60s) while the progress message shows «⏳ سایت موقتاً وصل نمی‌شه، دوباره تلاش می‌کنم…». Only after every path fails does it report a clear Persian error explaining the site is temporarily blocking the host and to retry in a few minutes. Permanent errors (404 etc.) are not retried.
+- 213 tests.
+
 ## v4.4.9
 - **Preflight stall fix**: after the page phase the copy froze for minutes HEAD-ing ~4867 assets for the size estimate (602 pages done, progress message frozen) — the old pool exit awaited every slow HEAD even past the deadline. Preflight now has a **hard 10s cap** (config/env clamped, running HEADs abandoned via `shutdown(wait=False, cancel_futures=True)`), HEADs at most **300 sampled assets** and extrapolates, per-HEAD timeout 3s with **no retries**, heartbeat progress («🔎 مرحله برآورد حجم» + elapsed, `_status.json` phase=`preflight`), and an incomplete/unknown estimate **never blocks** the copy (in-download disk guard is the backstop); only a complete estimate that cannot fit stops early.
 - 204 tests.

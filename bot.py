@@ -37,6 +37,7 @@ No third-party dependencies: Python 3.10+ standard library only.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import ftplib
 import gzip
@@ -70,7 +71,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.9"
+VERSION = "4.5.1"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -222,6 +223,11 @@ class Config:
     admin_user_ids: set[int] = field(default_factory=set)
     download_ttl_hours: float = 24.0
     monitor_interval_hours: float = 6.0
+    # v4.5.1: optional proxy for SITE fetching only (never Telegram),
+    # from .env PROXY_URL only: socks5://[user:pass@]host:port or
+    # http://[user:pass@]host:port. Lets copies go through a config/
+    # VPN endpoint when the origin blocks the host IP.
+    proxy_url: str = ""
 
     def __post_init__(self):
         if not self.admin_user_ids and self.allowed_user_ids:
@@ -304,6 +310,7 @@ class Config:
             admin_user_ids=admins,
             download_ttl_hours=max(0.1, _env_float("DOWNLOAD_TTL_HOURS", 24.0)),
             monitor_interval_hours=max(0.25, _env_float("MONITOR_INTERVAL_HOURS", 6.0)),
+            proxy_url=os.environ.get("PROXY_URL", "").strip(),
         )
 
     def preview_url(self, token: str) -> str:
@@ -503,6 +510,214 @@ def validate_public_url(url: str) -> urllib.parse.ParseResult:
     return parsed
 
 
+# --------------------------------------------------------------------------
+# Proxy (v4.5.1): optional PROXY_URL from .env for SITE fetching only.
+# When the origin blocks/rate-limits the host IP, copies can go through
+# a user-configured config/VPN endpoint: socks5://[user:pass@]host:port
+# or http://[user:pass@]host:port (HTTP CONNECT tunnel). The proxy is
+# user-configured and trusted; the TARGET url is still SSRF-validated
+# (public http/https, ports 80/443) before every request/redirect hop.
+# Telegram API traffic never uses the proxy. The password is never
+# echoed (/proxy shows a masked status), never in argv (curl gets it
+# via a 0600 config file) and never logged.
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    scheme: str          # socks5 | http
+    host: str
+    port: int
+    username: str = ""
+    password: str = ""
+
+    @property
+    def masked(self) -> str:
+        auth = f"{self.username}:***@" if self.username else ""
+        return f"{self.scheme}://{auth}{self.host}:{self.port}"
+
+    @property
+    def curl_url(self) -> str:
+        # socks5h = resolve the target hostname at the proxy (remote DNS),
+        # matching the stdlib SOCKS5 path which sends the domain name.
+        scheme = "socks5h" if self.scheme == "socks5" else "http"
+        auth = ""
+        if self.username:
+            auth = urllib.parse.quote(self.username, safe="")
+            if self.password:
+                auth += ":" + urllib.parse.quote(self.password, safe="")
+            auth += "@"
+        return f"{scheme}://{auth}{self.host}:{self.port}"
+
+    @property
+    def identity(self) -> tuple:
+        # Pool-key identity (no password material beyond a hash).
+        digest = hashlib.sha256(self.password.encode()).hexdigest()[:12]
+        return (self.scheme, self.host, self.port, self.username, digest)
+
+
+def parse_proxy_url(raw: str) -> ProxyConfig | None:
+    """Parse PROXY_URL; None when empty. MirrorError when malformed."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme in ("socks5h", "socks"):
+        scheme = "socks5"
+    if scheme not in ("socks5", "http"):
+        raise MirrorError(
+            "PROXY_URL معتبر نیست؛ فقط socks5:// یا http:// قبول می‌شود.")
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if not host or not port:
+        raise MirrorError("PROXY_URL معتبر نیست؛ host و port لازم است "
+                          "(مثل socks5://127.0.0.1:1080).")
+    return ProxyConfig(
+        scheme=scheme, host=host, port=port,
+        username=urllib.parse.unquote(parsed.username or ""),
+        password=urllib.parse.unquote(parsed.password or ""))
+
+
+_PROXY: ProxyConfig | None = None
+_PROXY_SET = False   # distinguishes "not configured yet" from "off"
+
+
+def set_proxy_url(raw: str) -> ProxyConfig | None:
+    """Set/clear the site-fetch proxy (from Config/.env at startup)."""
+    global _PROXY, _PROXY_SET
+    _PROXY = parse_proxy_url(raw)
+    _PROXY_SET = True
+    return _PROXY
+
+
+def get_proxy() -> ProxyConfig | None:
+    global _PROXY, _PROXY_SET
+    if not _PROXY_SET:
+        _PROXY = parse_proxy_url(os.environ.get("PROXY_URL", ""))
+        _PROXY_SET = True
+    return _PROXY
+
+
+def proxy_status_fa() -> str:
+    proxy = get_proxy()
+    if proxy is None:
+        return ("🧦 پراکسی: خاموشه\n"
+                "اگه سایت آی‌پی هاست رو بلاک کرد، تو فایل .env روی هاست "
+                "این رو بذار و ربات رو ری‌استارت کن:\n"
+                "PROXY_URL=socks5://127.0.0.1:1080\n"
+                "(یا http://user:pass@host:port — رمز رو هیچ‌وقت تو چت نفرست)")
+    return (f"🧦 پراکسی: روشنه ✅\n{proxy.masked}\n"
+            "همه دانلودهای سایت از این مسیر می‌رن (تلگرام نه). "
+            "تغییرش فقط از .env روی هاست + ری‌استارت.")
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise MirrorError("اتصال از طریق پراکسی قطع شد.")
+        data += chunk
+    return data
+
+
+def _socks5_connect(sock: socket.socket, proxy: ProxyConfig,
+                    host: str, port: int) -> None:
+    methods = b"\x00\x02" if proxy.username else b"\x00"
+    sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+    reply = _recv_exact(sock, 2)
+    if reply[0] != 5 or reply[1] == 0xFF:
+        raise MirrorError("پراکسی SOCKS5 روش ورود رو قبول نکرد.")
+    if reply[1] == 0x02:  # username/password auth (RFC 1929)
+        user = proxy.username.encode()[:255]
+        password = proxy.password.encode()[:255]
+        sock.sendall(b"\x01" + bytes([len(user)]) + user
+                     + bytes([len(password)]) + password)
+        auth_reply = _recv_exact(sock, 2)
+        if auth_reply[1] != 0:
+            raise MirrorError("نام کاربری/رمز پراکسی SOCKS5 رد شد.")
+    elif reply[1] != 0x00:
+        raise MirrorError("پراکسی SOCKS5 روش ورود ناشناخته خواست.")
+    # CONNECT with domain name (remote DNS at the proxy) or literal IP.
+    try:
+        ip = ipaddress.ip_address(host)
+        addr = (b"\x01" + ip.packed) if ip.version == 4 else (b"\x04" + ip.packed)
+    except ValueError:
+        encoded = host.encode("idna")
+        if len(encoded) > 255:
+            raise MirrorError("نام دامنه برای پراکسی خیلی بلنده.")
+        addr = b"\x03" + bytes([len(encoded)]) + encoded
+    sock.sendall(b"\x05\x01\x00" + addr + port.to_bytes(2, "big"))
+    head = _recv_exact(sock, 4)
+    if head[0] != 5 or head[1] != 0:
+        raise MirrorError(f"پراکسی SOCKS5 اتصال به سایت رو رد کرد (کد {head[1]}).")
+    atyp = head[3]
+    if atyp == 1:
+        _recv_exact(sock, 4)
+    elif atyp == 3:
+        _recv_exact(sock, _recv_exact(sock, 1)[0])
+    elif atyp == 4:
+        _recv_exact(sock, 16)
+    else:
+        raise MirrorError("پاسخ پراکسی SOCKS5 نامعتبر بود.")
+    _recv_exact(sock, 2)  # bound port
+
+
+def _http_connect(sock: socket.socket, proxy: ProxyConfig,
+                  host: str, port: int) -> None:
+    target = f"{host}:{port}"
+    lines = [f"CONNECT {target} HTTP/1.1", f"Host: {target}",
+             "Proxy-Connection: keep-alive"]
+    if proxy.username:
+        token = base64.b64encode(
+            f"{proxy.username}:{proxy.password}".encode()).decode()
+        lines.append(f"Proxy-Authorization: Basic {token}")
+    sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+    # Read the response header byte-wise so no tunnel bytes are swallowed.
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise MirrorError("اتصال از طریق پراکسی قطع شد.")
+        data += chunk
+        if len(data) > 65536:
+            raise MirrorError("پاسخ پراکسی HTTP نامعتبر بود.")
+    status_line = data.split(b"\r\n", 1)[0].decode("latin-1", "ignore")
+    match = re.match(r"HTTP/[\d.]+\s+(\d+)", status_line)
+    if not match or int(match.group(1)) != 200:
+        raise MirrorError(
+            f"پراکسی HTTP اتصال به سایت رو رد کرد: {status_line[:120]}")
+
+
+def _proxy_connect_socket(host: str, port: int,
+                          timeout: float) -> socket.socket:
+    """TCP socket to (host, port) tunnelled through the configured proxy."""
+    proxy = get_proxy()
+    assert proxy is not None
+    try:
+        sock = socket.create_connection((proxy.host, proxy.port),
+                                        timeout=timeout)
+    except OSError as exc:
+        raise MirrorError(
+            f"اتصال به پراکسی ({proxy.masked}) نشد: {exc}")
+    try:
+        sock.settimeout(timeout)
+        if proxy.scheme == "socks5":
+            _socks5_connect(sock, proxy, host, port)
+        else:
+            _http_connect(sock, proxy, host, port)
+    except BaseException:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+    return sock
+
+
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         newurl = encode_url(newurl)
@@ -576,7 +791,9 @@ def _get_conn(scheme: str, host: str, port: int,
               context: ssl.SSLContext | None, timeout: float | None = None):
     if timeout is None:
         timeout = _CONNECT_TIMEOUT
-    key = (scheme, host, port, id(context) if context is not None else 0)
+    proxy = get_proxy()
+    key = (scheme, host, port, id(context) if context is not None else 0,
+           proxy.identity if proxy else None)
     pool = _conn_pool()
     conn = pool.get(key)
     if conn is not None:
@@ -589,6 +806,18 @@ def _get_conn(scheme: str, host: str, port: int,
             context=context or ssl.create_default_context())
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    if proxy is not None:
+        # Tunnel through the proxy, then (for https) TLS to the TARGET
+        # host — certificate verification stays against the real site.
+        sock = _proxy_connect_socket(host, port, timeout)
+        if scheme == "https":
+            ctx = context or ssl.create_default_context()
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            except BaseException:
+                sock.close()
+                raise
+        conn.sock = sock
     pool[key] = conn
     return key, conn, False
 
@@ -756,6 +985,29 @@ def _is_ssl_error(exc: BaseException) -> bool:
     return isinstance(reason, ssl.SSLError) or "SSL" in str(reason) or "TLS" in str(reason)
 
 
+_CONN_REFUSED_MARKERS = (
+    "Connection refused", "Errno 111", "ECONNREFUSED",
+    "Failed to connect", "curl: (7)",
+)
+
+
+def _is_conn_refused(exc: BaseException) -> bool:
+    """Origin actively refused the TCP connection (errno 111).
+
+    Live v4.4.9 bug: after heavy crawling sheltertm temporarily
+    refused the host IP and the copy died at start with
+    «اتصال به سایت نشد: [Errno 111] Connection refused». Refusal is
+    usually temporary (rate-limit / firewall cooldown), so it is
+    retryable everywhere: rotate TLS profiles, try curl, back off."""
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    if getattr(reason, "errno", None) == 111:
+        return True
+    text = f"{exc} {reason}"
+    return any(m in text for m in _CONN_REFUSED_MARKERS)
+
+
 def _parse_curl_headers(text: str) -> tuple[int, dict[str, str]]:
     blocks = [b for b in re.split(r"\r?\n\r?\n", text.strip()) if b.strip()]
     if not blocks:
@@ -817,10 +1069,14 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
             ]
             if max_bytes > 0:
                 args[1:1] = ["--max-filesize", str(max_bytes)]
-            if cookie_header or auth_header:
-                # Cookie/Authorization via a 0600 curl config, never argv/logs.
+            proxy = get_proxy()
+            if cookie_header or auth_header or proxy is not None:
+                # Cookie/Authorization/proxy via a 0600 curl config,
+                # never argv/logs (proxy password included).
                 cfg = Path(tmp) / "curl.cfg"
                 cfg_lines = []
+                if proxy is not None:
+                    cfg_lines.append(f'proxy = "{proxy.curl_url}"')
                 if cookie_header:
                     safe = cookie_header.replace("\\", "").replace('"', "")
                     cfg_lines.append(f'header = "Cookie: {safe}"')
@@ -870,6 +1126,7 @@ def _fetch_url_once(url: str, max_bytes: int, cookie_header: str = "",
         ("legacy", None),
     ]
     last_ssl_error: BaseException | None = None
+    last_refused_error: BaseException | None = None
     for name, _ in attempts:
         context = None
         if name == "tls12":
@@ -896,6 +1153,11 @@ def _fetch_url_once(url: str, max_bytes: int, cookie_header: str = "",
             if _is_ssl_error(exc):
                 last_ssl_error = exc
                 continue  # try the next TLS profile
+            if _is_conn_refused(exc):
+                # Rotate TLS profiles too: a middlebox/firewall may
+                # refuse one handshake fingerprint but accept another.
+                last_refused_error = exc
+                continue
             raise MirrorError(f"اتصال به سایت نشد: {getattr(exc, 'reason', exc)}")
     # Every Python TLS profile failed the handshake: try the host's curl.
     try:
@@ -903,6 +1165,13 @@ def _fetch_url_once(url: str, max_bytes: int, cookie_header: str = "",
                                 auth_header=auth_header)
     except MirrorError as curl_error:
         host = urllib.parse.urlparse(url).hostname or url
+        if last_refused_error is not None and last_ssl_error is None:
+            raise MirrorError(
+                f"اتصال به {host} رد شد (Connection refused)؛ سایت موقتاً "
+                "جلوی این هاست را گرفته (احتمالاً محدودیت موقت بعد از "
+                "دانلود زیاد). چند دقیقه دیگر دوباره تلاش کن. "
+                f"جزئیات: {getattr(last_refused_error, 'reason', last_refused_error)} "
+                f"| {curl_error}")
         raise MirrorError(
             f"اتصال امن (SSL) به {host} با هیچ روشی برقرار نشد؛ "
             "احتمالاً تنظیمات TLS آن سایت با هاست ناسازگار است یا سایت جلوی ربات را می‌گیرد. "
@@ -931,6 +1200,8 @@ def _is_congestion(exc: BaseException) -> bool:
     if _transient_status(exc) is not None:
         return True
     text = str(exc)
+    if _is_conn_refused(exc):
+        return True
     return ("اتصال به سایت نشد" in text or "Connection reset" in text
             or "RemoteDisconnected" in text or "BrokenPipe" in text
             or any(m in text for m in _STALE_CONN_MARKERS))
@@ -963,7 +1234,8 @@ def _is_retryable_asset_error(exc: BaseException) -> bool:
     return any(k in text for k in (
         "اتصال به سایت نشد", "اتصال امن (SSL)", "دامنه پیدا نشد",
         "timed out", "Timeout", "Connection", "RemoteDisconnected",
-        "BrokenPipe", "curl هم نتوانست", "گیرکرده",
+        "BrokenPipe", "curl هم نتوانست", "گیرکرده", "پراکسی",
+        *_CONN_REFUSED_MARKERS,
         *_STALE_CONN_MARKERS))
 
 
@@ -2450,15 +2722,50 @@ def _decode_html(result: FetchResult) -> str:
         return result.data.decode("utf-8", errors="replace")
 
 
+# v4.5.0: initial-page connection retry. If the origin temporarily
+# refuses/resets the host (firewall cooldown after heavy crawling),
+# keep retrying the FIRST page with backoff for ~2.5 minutes instead
+# of dying instantly; the user sees «سایت موقتاً وصل نمی‌شه…».
+_INITIAL_RETRY_DEADLINE_SEC = 150.0
+_INITIAL_RETRY_DELAYS = (2.0, 4.0, 8.0, 15.0, 30.0, 45.0, 60.0)
+
+
+def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
+                              connect_progress=None):
+    deadline = time.time() + _INITIAL_RETRY_DEADLINE_SEC
+    attempt = 0
+    while True:
+        try:
+            return fetch(start_url, config.max_file_bytes)
+        except MirrorError as exc:
+            retryable = (_is_conn_refused(exc) or _is_congestion(exc)
+                         or _transient_status(exc) is not None)
+            if not retryable or time.time() >= deadline:
+                raise
+            delay = _INITIAL_RETRY_DELAYS[
+                min(attempt, len(_INITIAL_RETRY_DELAYS) - 1)]
+            delay = min(delay, max(0.0, deadline - time.time()))
+            attempt += 1
+            if connect_progress:
+                try:
+                    connect_progress(attempt, delay)
+                except Exception:
+                    pass
+            if delay > 0:
+                time.sleep(delay)
+
+
 def _fetch_main_page(fetch, start_url: str, config: Config,
-                     html_override: str | None) -> tuple[str, str, int]:
+                     html_override: str | None,
+                     connect_progress=None) -> tuple[str, str, int]:
     """Return (final_url, html_text, byte_count) for the start page."""
     if html_override is not None:
         html_text = html_override
         if "<html" not in html_text.lower() and "<!doctype" not in html_text.lower():
             raise MirrorError("خروجی رندر مرورگر شبیه صفحه HTML نیست.")
         return start_url, html_text, len(html_text.encode("utf-8"))
-    main = fetch(start_url, config.max_file_bytes)
+    main = _fetch_initial_with_retry(fetch, start_url, config,
+                                     connect_progress)
     if main.content_type and main.content_type not in (
         "text/html", "application/xhtml+xml", "text/plain", "",
     ):
@@ -2504,13 +2811,15 @@ def mirror_site(
     preflight=None,
     head_fetcher=None,
     preflight_progress=None,
+    connect_progress=None,
 ) -> MirrorResult:
     """Download one page + its referenced assets into dest_dir."""
     fetch = fetcher or fetch_url
     options = options or CopyOptions()
     dest_dir.mkdir(parents=True, exist_ok=True)
     ensure_disk_space(dest_dir, config)
-    final_url, html_text, main_bytes = _fetch_main_page(fetch, start_url, config, html_override)
+    final_url, html_text, main_bytes = _fetch_main_page(
+        fetch, start_url, config, html_override, connect_progress)
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
     junk_removed = 0
     if options.strip_junk:
@@ -2644,6 +2953,7 @@ def mirror_site_multi(
     preflight=None,
     head_fetcher=None,
     preflight_progress=None,
+    connect_progress=None,
 ) -> MirrorResult:
     """Copy a whole site exhaustively: BFS over internal links including
     subdomains of the same registrable domain, sitemaps (incl. robots.txt
@@ -2665,7 +2975,7 @@ def mirror_site_multi(
     ensure_disk_space(dest_dir, config)
 
     final_url, start_html, start_bytes = _fetch_main_page(
-        fetch, start_url, config, html_override
+        fetch, start_url, config, html_override, connect_progress
     )
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
     main_canonical = canonical_host(main_host)
@@ -3433,14 +3743,22 @@ def screenshot_url(url: str, out_path: Path, config: Config,
         return None
     runner = runner or _default_runner
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    proxy = get_proxy()
     if "wkhtmltoimage" in Path(binary).name:
-        cmd = [binary, "--quiet", "--width", "1280", url, str(out_path)]
+        cmd = [binary, "--quiet", "--width", "1280"]
+        if proxy is not None:
+            cmd += ["--proxy", proxy.curl_url]
+        cmd += [url, str(out_path)]
     else:
         cmd = [
             binary, "--headless=new", "--disable-gpu", "--no-sandbox",
             "--hide-scrollbars", "--window-size=1280,900",
-            "--virtual-time-budget=6000", f"--screenshot={out_path}", url,
+            "--virtual-time-budget=6000", f"--screenshot={out_path}",
         ]
+        if proxy is not None:
+            # Chrome cannot take proxy auth in this flag; host:port only.
+            cmd.append(f"--proxy-server={proxy.scheme}://{proxy.host}:{proxy.port}")
+        cmd.append(url)
     try:
         runner(cmd, timeout=60)
     except Exception as exc:
@@ -3459,8 +3777,12 @@ def render_dom(url: str, config: Config, runner=None, which=None) -> str | None:
     runner = runner or _default_runner
     cmd = [
         binary, "--headless=new", "--disable-gpu", "--no-sandbox",
-        "--virtual-time-budget=8000", "--dump-dom", url,
+        "--virtual-time-budget=8000", "--dump-dom",
     ]
+    proxy = get_proxy()
+    if proxy is not None:
+        cmd.append(f"--proxy-server={proxy.scheme}://{proxy.host}:{proxy.port}")
+    cmd.append(url)
     try:
         result = runner(cmd, timeout=90)
     except Exception as exc:
@@ -4265,6 +4587,67 @@ def _login_request_urllib(method: str, url: str, data: bytes | None,
     return status, location, set_cookies or [], content_type, raw[:2_000_000]
 
 
+def _login_request_proxy(method: str, url: str, data: bytes | None,
+                         jar: _SimpleCookieJar, referer: str,
+                         context: ssl.SSLContext | None,
+                         extra_headers: dict | None = None):
+    """Login request tunnelled through the proxy via http.client
+    (urllib has no SOCKS support). Same return shape as the urllib one."""
+    url = encode_url(url)
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.params:
+        target += ";" + parsed.params
+    if parsed.query:
+        target += "?" + parsed.query
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Encoding": "gzip",
+        "Connection": "close",
+    }
+    if jar.header():
+        headers["Cookie"] = jar.header()
+    if referer:
+        headers["Referer"] = encode_url(referer)
+    if data is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if extra_headers:
+        headers.update(extra_headers)
+    sock = _proxy_connect_socket(host, port, 20)
+    try:
+        if scheme == "https":
+            ctx = context or ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+        conn = http.client.HTTPConnection(host, port, timeout=20)
+        conn.sock = sock
+        conn.request(method, target, body=data, headers=headers)
+        response = conn.getresponse()
+        status = response.status
+        raw = response.read(2_000_001)
+        resp_headers = response.headers
+        encoding = (resp_headers.get("Content-Encoding") or "").lower()
+        set_cookies = resp_headers.get_all("Set-Cookie") or []
+        location = resp_headers.get("Location") or ""
+        content_type = resp_headers.get("Content-Type") or ""
+        conn.close()
+    except BaseException:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        raise
+    if encoding == "gzip" and raw:
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
+    return status, location, set_cookies, content_type, raw[:2_000_000]
+
+
 def _parse_curl_header_pairs(text: str) -> tuple[int, list[tuple[str, str]]]:
     blocks = [b for b in re.split(r"\r?\n\r?\n", text.strip()) if b.strip()]
     if not blocks:
@@ -4294,6 +4677,9 @@ def _login_request_curl(method: str, url: str, data: bytes | None,
         header_path = Path(tmp) / "headers.txt"
         body_path = Path(tmp) / "body.bin"
         cfg_lines = []
+        proxy = get_proxy()
+        if proxy is not None:
+            cfg_lines.append(f'proxy = "{proxy.curl_url}"')
         if jar.header():
             safe = jar.header().replace("\\", "").replace('"', "")
             cfg_lines.append(f'header = "Cookie: {safe}"')
@@ -4356,6 +4742,9 @@ def _login_request(method: str, url: str, data: bytes | None,
         elif name == "legacy":
             context = _legacy_tls_context()
         try:
+            if get_proxy() is not None:
+                return _login_request_proxy(method, url, data, jar, referer,
+                                            context, extra_headers)
             return _login_request_urllib(method, url, data, jar, referer, context,
                                          extra_headers)
         except MirrorError:
@@ -5581,7 +5970,7 @@ START_TEXT = (
 COMMANDS = (
     "/start", "/menu", "/help", "/copy", "/copyall", "/copyjs",
     "/login", "/cookies", "/history", "/previews",
-    "/watch", "/watches", "/schedule", "/schedules", "/cancel",
+    "/watch", "/watches", "/schedule", "/schedules", "/proxy", "/cancel",
 )
 HIDDEN_COMMANDS = ("/start", "/menu")
 
@@ -5612,6 +6001,7 @@ HELP_TEXT = (
     "/watches — لیست مانیتورها و لغو\n"
     "/schedule آدرس daily — بکاپ خودکار روزانه (weekly = هفتگی)\n"
     "/schedules — لیست بکاپ‌ها و لغو\n"
+    "/proxy — وضعیت پراکسی دانلود (تنظیمش فقط از .env روی هاست)\n"
     "انتقال وردپرس: فایل بکاپ زیپ رو همین‌جا بفرست (تا حدود ۲۰ مگ).\n"
     "خروجی قالب وردپرس و پروژه React: دکمه‌هاش بعد هر کپی میان.\n\n"
     "/cancel — لغو کار در حال انجام | /menu — منوی اصلی | /help — همین راهنما\n\n"
@@ -5637,6 +6027,8 @@ def main_menu_markup() -> dict:
 class TelegramBot:
     def __init__(self, config: Config):
         self.config = config
+        # Site-fetch proxy from .env (PROXY_URL); Telegram never uses it.
+        set_proxy_url(config.proxy_url)
         self.api = f"https://api.telegram.org/bot{config.token}"
         self._lock = threading.Lock()
         self._active_users: set[int] = set()
@@ -5832,6 +6224,9 @@ class TelegramBot:
             return
         if command == "/schedules":
             self._send_schedules(chat_id, user_id)
+            return
+        if command == "/proxy":
+            self.send_message(chat_id, proxy_status_fa(), main_menu_markup())
             return
         if command == "/cookies":
             self._handle_cookies_command(chat_id, user_id, args)
@@ -6751,6 +7146,14 @@ class TelegramBot:
                         f"بررسی شد. ⏳ ({_elapsed()})\n{url}",
                     )
 
+            def connect_progress(attempt: int, delay: float) -> None:
+                if progress_id:
+                    self.edit_message(
+                        chat_id, progress_id,
+                        f"⏳ سایت موقتاً وصل نمی‌شه، دوباره تلاش می‌کنم… "
+                        f"(تلاش {attempt}، حدود {int(delay)} ثانیه دیگه) ({_elapsed()})\n{url}",
+                    )
+
             def page_progress(info: dict) -> None:
                 if progress_id:
                     self.edit_message(
@@ -6795,6 +7198,7 @@ class TelegramBot:
                     page_progress=page_progress,
                     preflight=preflight_callback, head_fetcher=head_fetcher,
                     preflight_progress=preflight_progress,
+                    connect_progress=connect_progress,
                 )
             else:
                 result = mirror_site(
@@ -6803,6 +7207,7 @@ class TelegramBot:
                     fetcher=fetcher, options=options,
                     preflight=preflight_callback, head_fetcher=head_fetcher,
                     preflight_progress=preflight_progress,
+                    connect_progress=connect_progress,
                 )
 
             host = urllib.parse.urlparse(result.final_url).hostname or "site"

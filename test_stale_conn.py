@@ -123,7 +123,7 @@ class TestStaleStateErrors(unittest.TestCase):
         import threading
         threading.Thread(target=server.serve_forever, daemon=True).start()
         dead = _DeadConn(hc.CannotSendRequest("Request-sent"))
-        key = ("http", "127.0.0.1", port, 0)
+        key = ("http", "127.0.0.1", port, 0, None)  # + proxy identity (v4.5.1)
         bot._conn_pool()[key] = dead
         try:
             with patch.object(
