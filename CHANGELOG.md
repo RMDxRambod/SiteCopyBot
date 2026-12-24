@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.4
+- **Help/menu redesign (Persian)**: `/start` is a short welcome; `/help` is grouped by category (quick start, copy, login/cookies, files/previews, tools) with one-line descriptions and examples instead of a wall of text. Menu buttons reordered: main copy actions first, then history/previews, login/cookies, monitor/backup, help. A test guarantees every handled command appears in help (or is explicitly hidden).
+- 171 tests.
+
 ## v4.4.3
 - **Max speed**: pages now crawl in parallel (`PAGE_WORKERS`, default 16; sitemap/feed discovery is parallel too, page cap counts in-flight pages so it stays exact), asset downloads default to 32 workers (`DOWNLOAD_WORKERS`, up to 64), preflight HEADs default to 32 workers. Old explicit `.env` worker defaults (8/16) migrate up automatically.
 - **Keep-alive connections**: fetches and preflight HEADs reuse per-thread pooled HTTP(S) connections instead of a fresh TCP+TLS handshake per file (stale sockets retry once on a fresh connection; SSRF validation still runs on every URL and redirect hop). DNS answers are cached for 5 minutes.

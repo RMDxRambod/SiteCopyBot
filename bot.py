@@ -69,7 +69,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.3"
+VERSION = "4.4.4"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -5098,41 +5098,66 @@ def watch_mark_checked(store: JsonStore, watch_id: str, fingerprint: str,
     store.update(fn)
 
 
+START_TEXT = (
+    "سلام! 👋 من سایت رو کپی می‌کنم و سورسش رو زیپ می‌دم، "
+    "با پیش‌نمایش موقت.\n"
+    "فقط آدرس سایت رو بفرست، یا از دکمه‌ها انتخاب کن:"
+)
+
+# Every command the bot handles (keep in sync with the dispatcher);
+# HIDDEN_COMMANDS are intentionally not listed in HELP_TEXT.
+COMMANDS = (
+    "/start", "/menu", "/help", "/copy", "/copyall", "/copyjs",
+    "/login", "/cookies", "/history", "/previews",
+    "/watch", "/watches", "/schedule", "/schedules", "/cancel",
+)
+HIDDEN_COMMANDS = ("/start", "/menu")
+
 HELP_TEXT = (
-    "سلام! 👋 من ربات کپی سایتم (نسخه ۴٫۴ — فقط برای ادمین).\n\n"
-    "• کپی یک صفحه: /copy https://example.com\n"
-    "• کپی کل سایت تا ته (با ساب‌دامین‌ها، بدون هیچ سقفی): "
-    "/copyall https://example.com\n"
-    "  عدد آخر اختیاریه و فقط وقتی می‌خوای محدودش کنی: /copyall https://example.com 50\n"
-    "  گزینه‌ها: depth=عمق، exclude=الگو (مثلاً exclude=/blog/*)، "
-    "no-strip (حذف نکردن چت/تبلیغ/ترکر)، no-optimize، no-clean\n"
-    "• سایت‌های React/Vue: /copyjs https://example.com\n"
-    "• سایت لاگین‌دار: /login https://example.com/wp-login.php و بعد نام کاربری و "
-    "رمز رو بفرست تا خودم لاگین کنم و کوکی رو ذخیره کنم؛ ورود پیامکی هم می‌شه: شماره رو می‌دی، کد میاد، کد رو می‌دی. "
-    "کوکی دستی هم می‌شه: /cookies example.com — لیست: /cookies — حذف: /cookies clear example.com\n"
-    "• مانیتور تغییر سایت: /watch https://example.com — با recopy آخرش، "
-    "بعد از تغییر خودش کپی تازه می‌گیره. لیست و لغو: /watches\n"
-    "• تاریخچه و کپی دوباره: /history\n"
-    "• پیش‌نمایش‌های ساخته‌شده و حذف از هاست: /previews\n"
-    "• بکاپ خودکار: /schedule https://example.com daily — لیست: /schedules\n"
-    "• انتقال وردپرس: فایل بکاپ زیپ رو بفرست (سقف تلگرام حدود ۲۰ مگ).\n\n"
-    "خروجی هر کپی: زیپ سورس (بزرگ‌تر از ۲۰ مگ با لینک دانلود موقت) + "
-    "پیش‌نمایش موقت + گزارش سئو/سرعت توی زیپ + دکمه خروجی قالب وردپرس و پروژه React.\n"
-    "نکته مهم: فقط بخش ظاهری سایت کپی می‌شه؛ کد سمت سرور و دیتابیس از بیرون دیده نمی‌شن. "
-    "فقط سایت خودت یا سایتی که اجازه‌اش رو داری کپی کن."
+    "❓ راهنمای ربات کپی سایت\n"
+    "فقط برای ادمین.\n\n"
+    "🚀 شروع سریع\n"
+    "۱) آدرس سایت رو بفرست (یا دکمه «کپی کل سایت» رو بزن).\n"
+    "۲) صبر کن کپی تموم شه؛ قبل دانلود، حجم و فضای هاست رو می‌گم.\n"
+    "۳) زیپ سورس و لینک پیش‌نمایش موقت رو تحویل بگیر.\n\n"
+    "🌐 کپی سایت\n"
+    "/copyall آدرس — کپی کل سایت با ساب‌دامین‌ها، بدون سقف\n"
+    "مثال: /copyall https://example.com\n"
+    "/copy آدرس — فقط همون یک صفحه\n"
+    "/copyjs آدرس — سایت‌های React/Vue (رندر جاوااسکریپت)\n"
+    "محدود کردن صفحه‌ها: /copyall https://example.com 50\n"
+    "گزینه‌ها: depth=عمق | exclude=/blog/* | no-strip | no-clean | no-optimize\n\n"
+    "🔐 سایت لاگین‌دار\n"
+    "/login آدرس‌صفحه‌ورود — خودم لاگین می‌کنم (رمز یا کد پیامکی)\n"
+    "مثال: /login https://example.com/wp-login.php\n"
+    "/cookies — کوکی‌های ذخیره‌شده | /cookies دامنه — ثبت دستی\n"
+    "حذف کوکی: /cookies clear example.com\n\n"
+    "🗂 فایل‌ها و پیش‌نمایش\n"
+    "/history — تاریخچه کپی‌ها و کپی دوباره\n"
+    "/previews — پیش‌نمایش‌های روی هاست و حذفشون\n\n"
+    "🛠 ابزارها\n"
+    "/watch آدرس — خبرم کن وقتی سایت عوض شد (recopy = کپی خودکار)\n"
+    "/watches — لیست مانیتورها و لغو\n"
+    "/schedule آدرس daily — بکاپ خودکار روزانه (weekly = هفتگی)\n"
+    "/schedules — لیست بکاپ‌ها و لغو\n"
+    "انتقال وردپرس: فایل بکاپ زیپ رو همین‌جا بفرست (تا حدود ۲۰ مگ).\n"
+    "خروجی قالب وردپرس و پروژه React: دکمه‌هاش بعد هر کپی میان.\n\n"
+    "/cancel — لغو کار در حال انجام | /menu — منوی اصلی | /help — همین راهنما\n\n"
+    "⚠️ فقط بخش ظاهری سایت کپی می‌شه؛ کد سمت سرور و دیتابیس از بیرون "
+    "دیده نمی‌شن. فقط سایت خودت یا سایتی که اجازه‌اش رو داری کپی کن."
 )
 
 
 def main_menu_markup() -> dict:
     return {"inline_keyboard": [
-        [{"text": "📄 کپی یک صفحه", "callback_data": "menu:copy"},
-         {"text": "🌐 کپی کل سایت", "callback_data": "menu:copyall"}],
+        [{"text": "🌐 کپی کل سایت", "callback_data": "menu:copyall"},
+         {"text": "📄 کپی یک صفحه", "callback_data": "menu:copy"}],
         [{"text": "🕘 تاریخچه", "callback_data": "menu:history"},
-         {"text": "⏰ بکاپ زمان‌بندی‌شده", "callback_data": "menu:schedule"}],
-        [{"text": "🍪 کوکی سایت لاگین‌دار", "callback_data": "menu:cookies"},
-         {"text": "🔐 لاگین خودکار", "callback_data": "menu:login"}],
-        [{"text": "👀 مانیتور تغییر سایت", "callback_data": "menu:watch"},
          {"text": "🗑 پیش‌نمایش‌ها", "callback_data": "menu:previews"}],
+        [{"text": "🔐 لاگین خودکار", "callback_data": "menu:login"},
+         {"text": "🍪 کوکی‌ها", "callback_data": "menu:cookies"}],
+        [{"text": "👀 مانیتور تغییر", "callback_data": "menu:watch"},
+         {"text": "⏰ بکاپ خودکار", "callback_data": "menu:schedule"}],
         [{"text": "❓ راهنما", "callback_data": "menu:help"}],
     ]}
 
@@ -5322,7 +5347,7 @@ class TelegramBot:
         args = text[len(text.split()[0]):].strip() if command else ""
 
         if command in ("/start", "/menu"):
-            self.send_message(chat_id, "سلام! 👋 چی کار کنیم؟", main_menu_markup())
+            self.send_message(chat_id, START_TEXT, main_menu_markup())
             return
         if command == "/help":
             self.send_message(chat_id, HELP_TEXT, main_menu_markup())
