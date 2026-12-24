@@ -68,7 +68,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -380,6 +380,62 @@ def _ip_is_public(ip_text: str) -> bool:
     )
 
 
+_PCT_ESCAPE_RE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _quote_url_component(value: str, safe: str) -> str:
+    """Percent-encode non-ASCII/unsafe chars, preserving existing %XX
+    escapes (hex upper-cased so raw and encoded forms dedupe to one URL)."""
+    parts = []
+    pos = 0
+    for match in _PCT_ESCAPE_RE.finditer(value):
+        parts.append(urllib.parse.quote(value[pos:match.start()], safe=safe))
+        parts.append(match.group(0).upper())
+        pos = match.end()
+    parts.append(urllib.parse.quote(value[pos:], safe=safe))
+    return "".join(parts)
+
+
+def encode_url(url: str) -> str:
+    """Make a URL safe for the HTTP request line / headers / curl argv.
+
+    Raw UTF-8 in path/query/fragment (e.g. Persian WordPress slugs like
+    /games/وارزون/) makes http.client raise 'ascii' codec errors; browsers
+    percent-encode them, so we do the same. Already-encoded URLs pass
+    through unchanged (no double-encoding); IDN hosts become punycode.
+    """
+    if not url:
+        return url
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if host and not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            pass
+    netloc = host
+    if ":" in netloc and not netloc.startswith("["):
+        netloc = f"[{netloc}]"  # IPv6 literal
+    try:
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+    except ValueError:
+        netloc = parsed.netloc
+    if parsed.username:
+        userinfo = urllib.parse.quote(parsed.username, safe="")
+        if parsed.password:
+            userinfo += ":" + urllib.parse.quote(parsed.password, safe="")
+        netloc = f"{userinfo}@{netloc}"
+    path = _quote_url_component(parsed.path, safe="/:@!$&'()*+,;=~-._")
+    params = _quote_url_component(parsed.params, safe="/:@!$&'()*+,;=~-._")
+    query = _quote_url_component(parsed.query, safe="/?:@!$&'()*+,;=~-._[]")
+    fragment = _quote_url_component(parsed.fragment, safe="/?:@!$&'()*+,;=~-._[]")
+    return urllib.parse.urlunparse(
+        (parsed.scheme.lower(), netloc, path, params, query, fragment))
+
+
 def validate_public_url(url: str) -> urllib.parse.ParseResult:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -414,6 +470,7 @@ def validate_public_url(url: str) -> urllib.parse.ParseResult:
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        newurl = encode_url(newurl)
         validate_public_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -428,6 +485,7 @@ class FetchResult:
 
 def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None,
                         cookie_header: str = "", auth_header: str = "") -> FetchResult:
+    url = encode_url(url)
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,text/css,*/*;q=0.8",
@@ -443,7 +501,7 @@ def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = urllib.request.build_opener(*handlers)
     with opener.open(request, timeout=20) as response:
-        final_url = response.geturl()
+        final_url = encode_url(response.geturl())
         validate_public_url(final_url)
         raw = response.read(max_bytes + 1) if max_bytes > 0 else response.read()
         if max_bytes > 0 and len(raw) > max_bytes:
@@ -514,7 +572,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
     if not curl:
         raise MirrorError("curl روی هاست پیدا نشد.")
     run = runner or subprocess.run
-    current = url
+    current = encode_url(url)
     for _ in range(6):
         validate_public_url(current)
         with tempfile.TemporaryDirectory() as tmp:
@@ -557,7 +615,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 header_path.read_text(encoding="utf-8", errors="ignore")
             )
             if status in (301, 302, 303, 307, 308) and headers.get("location"):
-                current = urllib.parse.urljoin(current, headers["location"])
+                current = encode_url(urllib.parse.urljoin(current, headers["location"]))
                 continue
             if status >= 400 or status == 0:
                 raise MirrorError(f"سایت پاسخ {status or 'نامشخص'} داد.")
@@ -575,6 +633,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
 
 def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
               auth_header: str = "") -> FetchResult:
+    url = encode_url(url)
     validate_public_url(url)
     attempts: list[tuple[str, ssl.SSLContext | None]] = [
         ("default", None),
@@ -636,6 +695,7 @@ class PreflightError(MirrorError):
 def head_content_length(url: str, cookie_header: str = "",
                         auth_header: str = "", timeout: float = 5.0) -> int | None:
     """Content-Length via HEAD (Range GET fallback); None when unknown."""
+    url = encode_url(url)
     try:
         validate_public_url(url)
     except MirrorError:
@@ -649,7 +709,7 @@ def head_content_length(url: str, cookie_header: str = "",
     try:
         request = urllib.request.Request(url, headers=headers, method="HEAD")
         with opener.open(request, timeout=timeout) as response:
-            validate_public_url(response.geturl())
+            validate_public_url(encode_url(response.geturl()))
             length = response.headers.get("Content-Length")
             return int(length) if length and length.isdigit() else None
     except urllib.error.HTTPError as exc:
@@ -662,7 +722,7 @@ def head_content_length(url: str, cookie_header: str = "",
         range_headers = dict(headers, Range="bytes=0-0")
         request = urllib.request.Request(url, headers=range_headers)
         with opener.open(request, timeout=timeout) as response:
-            validate_public_url(response.geturl())
+            validate_public_url(encode_url(response.geturl()))
             response.read(1)
             content_range = response.headers.get("Content-Range") or ""
             match = re.search(r"/(\d+)\s*$", content_range)
@@ -880,7 +940,7 @@ def _resolve_ref(ref: str, base_url: str) -> str | None:
     parsed = urllib.parse.urlparse(absolute)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
-    return urllib.parse.urlunparse(parsed._replace(fragment=""))
+    return encode_url(urllib.parse.urlunparse(parsed._replace(fragment="")))
 
 
 def _srcset_urls(value: str) -> list[str]:
@@ -1103,7 +1163,7 @@ def scan_js_assets(js_text: str, js_url: str, limit: int = 60) -> list[str]:
             resolved = origin + "/" + ref
         parsed = urllib.parse.urlparse(resolved)
         if parsed.scheme in ("http", "https") and parsed.hostname:
-            clean = urllib.parse.urlunparse(parsed._replace(fragment=""))
+            clean = encode_url(urllib.parse.urlunparse(parsed._replace(fragment="")))
             if clean not in found:
                 found.append(clean)
     return found
@@ -1137,9 +1197,9 @@ def normalize_page_url(url: str) -> str:
         if not k.lower().startswith("utm_") and k.lower() not in ("fbclid", "gclid")
     ]
     query = urllib.parse.urlencode(sorted(query_pairs))
-    return urllib.parse.urlunparse(
+    return encode_url(urllib.parse.urlunparse(
         (parsed.scheme.lower(), parsed.netloc.lower(), path, "", query, "")
-    )
+    ))
 
 
 # --- same-site host matching (subdomains of one registrable domain) -------
@@ -1336,7 +1396,7 @@ def parse_sitemap(xml_text: str, main_host: str) -> tuple[list[str], list[str]]:
         if not same_site_host(parsed.hostname or "", main_host):
             continue
         if parsed.path.lower().endswith(".xml"):
-            children.append(url)
+            children.append(encode_url(url))
         else:
             normalized = normalize_page_url(url)
             if normalized not in pages:
@@ -2454,6 +2514,7 @@ def _default_runner(cmd: list[str], timeout: int = 60):
 def screenshot_url(url: str, out_path: Path, config: Config,
                    runner=None, which=None) -> Path | None:
     """Screenshot a URL with a local headless browser. None if unavailable."""
+    url = encode_url(url)
     binary = find_browser_binary(config, which=which)
     if not binary:
         return None
@@ -2480,6 +2541,7 @@ def render_dom(url: str, config: Config, runner=None, which=None) -> str | None:
     binary = find_browser_binary(config, which=which)
     if not binary or "wkhtmltoimage" in Path(binary).name:
         return None
+    url = encode_url(url)
     validate_public_url(url)  # SSRF guard applies to rendering too
     runner = runner or _default_runner
     cmd = [
@@ -3081,8 +3143,8 @@ def parse_login_form(html_text: str, base_url: str) -> dict | None:
     for form in _mark_hidden_forms(parser.forms):
         if not form.get("hidden") and _visible_password_field(form):
             form = dict(form)
-            form["action_url"] = urllib.parse.urljoin(
-                base_url, html_lib.unescape(form["action"] or base_url))
+            form["action_url"] = encode_url(urllib.parse.urljoin(
+                base_url, html_lib.unescape(form["action"] or base_url)))
             return form
     return None
 
@@ -3226,6 +3288,8 @@ def _login_request_urllib(method: str, url: str, data: bytes | None,
                           jar: _SimpleCookieJar, referer: str,
                           context: ssl.SSLContext | None,
                           extra_headers: dict | None = None):
+    url = encode_url(url)
+    referer = encode_url(referer) if referer else referer
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -3289,6 +3353,8 @@ def _login_request_curl(method: str, url: str, data: bytes | None,
                         jar: _SimpleCookieJar, referer: str, runner=None,
                         extra_headers: dict | None = None):
     """curl fallback; POST body + Cookie via 0600 temp files, never argv."""
+    url = encode_url(url)
+    referer = encode_url(referer) if referer else referer
     curl = shutil.which("curl")
     if not curl:
         raise MirrorError("curl روی هاست پیدا نشد.")
@@ -3349,6 +3415,7 @@ def _login_request(method: str, url: str, data: bytes | None,
                    jar: _SimpleCookieJar, referer: str = "",
                    extra_headers: dict | None = None):
     """One request, no redirect following; TLS fallbacks like fetch_url."""
+    url = encode_url(url)
     validate_public_url(url)
     last_ssl_error: BaseException | None = None
     for name in ("default", "tls12", "legacy"):
@@ -3385,13 +3452,13 @@ def _login_follow(method: str, url: str, data: bytes | None,
     """Request + manual redirect following; every hop SSRF-validated.
 
     Returns (final_url, status, html_text, redirected)."""
-    current, redirected = url, False
+    current, redirected = encode_url(url), False
     for _ in range(max_redirects + 1):
         status, location, set_cookies, content_type, raw = _login_request(
             method, current, data, jar, referer, extra_headers)
         jar.absorb(set_cookies)
         if status in (301, 302, 303, 307, 308) and location:
-            nxt = urllib.parse.urljoin(current, location)
+            nxt = encode_url(urllib.parse.urljoin(current, location))
             validate_public_url(nxt)
             if status in (301, 302, 303):
                 method, data, extra_headers = "GET", None, None
@@ -3452,8 +3519,8 @@ def _all_forms(html_text: str, base_url: str) -> list[dict]:
     forms = []
     for form in _mark_hidden_forms(parser.forms):
         form = dict(form)
-        form["action_url"] = urllib.parse.urljoin(
-            base_url, html_lib.unescape(form["action"] or base_url))
+        form["action_url"] = encode_url(urllib.parse.urljoin(
+            base_url, html_lib.unescape(form["action"] or base_url)))
         forms.append(form)
     return forms
 
@@ -3559,7 +3626,7 @@ def discover_api_endpoints(text: str, base_url: str) -> dict:
             text):
         kind = "pass" if key in ("pass", "password") else key
         if kind not in found and ("/" in val):
-            found[kind] = urllib.parse.urljoin(base_url, val)
+            found[kind] = encode_url(urllib.parse.urljoin(base_url, val))
     # Bare endpoint URL strings mentioning auth/otp/sms/verify/login.
     for val in re.findall(r"[\"\x27`]((?:https?://|/)[^\"\x27`\s<>]{2,160})[\"\x27`]",
                           text):
@@ -3572,7 +3639,7 @@ def discover_api_endpoints(text: str, base_url: str) -> dict:
             continue
         kind = _classify_endpoint(urllib.parse.urlparse(val).path)
         if kind and kind not in found:
-            found[kind] = urllib.parse.urljoin(base_url, val)
+            found[kind] = encode_url(urllib.parse.urljoin(base_url, val))
     # Same-host only: a login page must not send credentials elsewhere.
     host = (urllib.parse.urlparse(base_url).hostname or "").lower()
     return {k: v for k, v in found.items()
@@ -3591,7 +3658,7 @@ def _discover_api(session: LoginSession, html_text: str) -> dict:
     for src in scripts:
         if tried >= 3:
             break
-        url = urllib.parse.urljoin(session.page_url, html_lib.unescape(src))
+        url = encode_url(urllib.parse.urljoin(session.page_url, html_lib.unescape(src)))
         if (urllib.parse.urlparse(url).hostname or "").lower() != host:
             continue
         if not re.search(r"(login|auth|otp|signin)", url, re.IGNORECASE) \

@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.1
+- **Persian/non-ASCII URL fix**: raw UTF-8 URLs (e.g. WordPress slugs like `/games/وارزون/`, `/category/اخبار/`) no longer fail with `'ascii' codec can't encode characters`. Path, query and fragment are percent-encoded at collection, normalization and every fetch layer (page crawl, assets, HEAD preflight, login, curl fallback, redirects); already-encoded URLs are never double-encoded, and raw vs encoded forms of the same URL dedupe to one.
+- 150 tests.
+
 ## v4.4.0
 - **No copy caps**: pages, files, total size, single-file size, asset queue and subdomains are unlimited by default (`0` = no limit). Explicit positive `.env` values still cap; legacy default values in old `.env` files migrate to unlimited. `/copyall <url> N` still limits pages when given.
 - **Preflight disk report**: on copy start the bot reports host free space + reserve; after crawling pages and before downloading assets it estimates total size via parallel HEAD requests, reports pages/files/estimated size/free space, and stops before downloading if site + preview + zip cannot fit. Unknown sizes proceed with the in-download disk guard as backstop.
