@@ -1,13 +1,6 @@
 <div align="center">
 
-```
-███████╗██╗████████╗███████╗ ██████╗ ██████╗ ██████╗ ██╗   ██╗██████╗  ██████╗ ████████╗
-██╔════╝██║╚══██╔══╝██╔════╝██╔════╝██╔═══██╗██╔══██╗╚██╗ ██╔╝██╔══██╗██╔═══██╗╚══██╔══╝
-███████╗██║   ██║   █████╗  ██║     ██║   ██║██████╔╝ ╚████╔╝ ██████╔╝██║   ██║   ██║
-╚════██║██║   ██║   ██╔══╝  ██║     ██║   ██║██╔══██╗  ╚██╔╝  ██╔══██╗██║   ██║   ██║
-███████║██║   ██║   ███████╗╚██████╗╚██████╔╝██║  ██║   ██║   ██║  ██║╚██████╔╝   ██║
-╚══════╝╚═╝   ╚═╝   ╚══════╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚═╝  ╚═╝ ╚═════╝    ╚═╝
-```
+<img src="docs/banner.svg" alt="SiteCopyBot" width="100%">
 
 # 🗿 SiteCopyBot
 
@@ -19,7 +12,7 @@ every page, every subdomain, every asset — *all the way*. 🔥
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](#quick-start)
 [![Dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-125%20passing-brightgreen)](#tests)
+[![Tests](https://img.shields.io/badge/tests-135%20passing-brightgreen)](#tests)
 
 **[فارسی](README-fa.md)** · English
 
@@ -64,7 +57,7 @@ link, without leaving Telegram.
 |---|---|
 | 🌐 | **Whole-site copy** — multi-page crawl with sitemap, robots.txt, RSS feeds, pagination, hreflang/canonical, same-domain iframes and downloadable files |
 | 🕸️ | **Subdomains included** — `shop.`, `blog.`, `login.`… each in `_subdomains/<host>/`, cross-links rewritten both ways |
-| 🚀 | **Exhaustive caps** — 1000 pages by default (5000 max), 15000 files, 2 GB, parallel downloads (8 workers) |
+| 🚀 | **No caps** — unlimited pages/files/size/subdomains, parallel downloads (8 workers), preflight disk report before downloading |
 | 🔐 | **Auto-login** — fills the real login form (CSRF + WordPress aware), mobile-number usernames, **SMS OTP**, password + 2FA, JS/API JSON logins |
 | 🍪 | **Cookie mode** — paste a session cookie for login-walled sites |
 | 🕵️ | **Honeypot-proof** — hidden form fields are never filled; method-choice buttons when a site offers both OTP and password |
@@ -141,7 +134,7 @@ Local notes:
 
 - The bot lives while the terminal is open. For always-on on a Linux server use `screen`/`tmux` or a small systemd service.
 - **Preview:** the bot has a built-in preview server (`PREVIEW_PORT`, default 8080), but on a home computer the preview link isn't reachable from outside (no public IP). The source ZIP is always delivered via Telegram; for a shareable preview link run the bot on a host/VPS and set `PREVIEW_DIR` + `PREVIEW_BASE_URL` (see cPanel below).
-- Big copies (up to 2 GB) use your own disk locally; the disk guard (`DISK_RESERVE_MB`) keeps it from filling up.
+- Copies are unlimited and use your own disk locally; before asset downloads the bot reports estimated size vs free space (preflight) and stops if it cannot fit. The disk guard (`DISK_RESERVE_MB`, default 500) always keeps that much free; `0` disables it.
 
 ### 📱 Termux (Android)
 
@@ -170,7 +163,7 @@ Termux notes:
 - `termux-wake-lock` stops Android from sleeping the bot mid-copy. Also disable **battery optimization** for Termux in phone settings, or Android will kill the process.
 - Background run: `nohup python bot.py > bot.log 2>&1 &`, watch with `tail -f bot.log`.
 - **Preview doesn't work on a phone:** no public IP, so the preview link can't be opened from outside. The ZIP arrives via Telegram; live preview needs a host/VPS.
-- Big copies eat phone storage; lower the caps in `.env` if space is tight (e.g. `MAX_TOTAL_MB=500`).
+- Copies are unlimited and eat phone storage; the preflight report warns before downloading. Set an explicit cap in `.env` if space is tight (e.g. `MAX_TOTAL_MB=500`).
 - Run `termux-setup-storage` once if you want to browse files in phone storage; the bot itself doesn't need it.
 
 ### Shared hosting (cPanel)
@@ -196,7 +189,7 @@ Termux notes:
 | Command | What it does |
 |---|---|
 | `/copy <url>` | Copy one page + source ZIP + preview |
-| `/copyall <url> [pages]` | Copy the whole site incl. subdomains (default 1000 pages) |
+| `/copyall <url> [pages]` | Copy the whole site incl. subdomains (unlimited; optional number limits pages) |
 | `/copyall <url> 50 depth=2 exclude=/blog/*` | Crawl controls (`no-strip`, `no-optimize`, `no-clean` too) |
 | `/copyjs <url>` | Render SPA (React/Vue) with headless Chrome, then copy |
 | `/login <login-url>` | Auto-login (password / mobile / SMS OTP / 2FA), then copy behind the login |
@@ -213,12 +206,14 @@ Termux notes:
 |---|---|---|
 | `BOT_TOKEN` | — | BotFather token (required) |
 | `ADMIN_USER_IDS` | — | Comma-separated admin Telegram IDs (required; empty = nobody) |
-| `DEFAULT_MAX_PAGES` | `1000` | Pages per whole-site copy (hard cap 5000) |
-| `MAX_FILES` | `15000` | Max files per copy |
-| `MAX_TOTAL_MB` | `2048` | Max total size per copy |
-| `MAX_FILE_MB` | `100` | Max single file size |
+| `DEFAULT_MAX_PAGES` | `0` (unlimited) | Pages per whole-site copy; positive value = explicit cap |
+| `MAX_FILES` | `0` (unlimited) | Max files per copy |
+| `MAX_TOTAL_MB` | `0` (unlimited) | Max total size per copy |
+| `MAX_FILE_MB` | `0` (unlimited) | Max single file size |
+| `MAX_ASSET_QUEUE` / `MAX_SUBDOMAINS` | `0` (unlimited) | Queued assets / subdomains per copy |
 | `DOWNLOAD_WORKERS` | `8` | Parallel asset downloads (1–16) |
-| `DISK_RESERVE_MB` | `500` | Free disk space always kept on the host |
+| `DISK_RESERVE_MB` | `500` | Free disk space always kept on the host (`0` disables the guard) |
+| `PREFLIGHT_TIMEOUT_SECONDS` | `60` | Time budget for the pre-download size estimate (HEAD requests) |
 | `PREVIEW_TTL_HOURS` | `2` | Temporary preview lifetime |
 | `DOWNLOAD_TTL_HOURS` | `24` | Large-ZIP download link lifetime |
 | `PREVIEW_DIR` / `PREVIEW_BASE_URL` | — | Serve previews from a public folder (cPanel) |

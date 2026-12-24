@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="SiteCopyBot — send a URL, get the whole site back">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#050505"/>
+      <stop offset="0.55" stop-color="#0a0a0c"/>
+      <stop offset="1" stop-color="#160607"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff2a2a"/>
+      <stop offset="1" stop-color="#ff6a00"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="360" fill="url(#bg)"/>
+  <rect x="0" y="354" width="1200" height="6" fill="url(#accent)"/>
+
+  <!-- subtle grid -->
+  <g stroke="#ffffff" stroke-opacity="0.045" stroke-width="1">
+    <path d="M100 0V360M200 0V360M300 0V360M400 0V360M500 0V360M600 0V360M700 0V360M800 0V360M900 0V360M1000 0V360M1100 0V360"/>
+    <path d="M0 60H1200M0 120H1200M0 180H1200M0 240H1200M0 300H1200"/>
+  </g>
+  <circle cx="1055" cy="58" r="150" fill="#ff2a2a" opacity="0.10"/>
+  <circle cx="120" cy="330" r="120" fill="#ff6a00" opacity="0.07"/>
+
+  <!-- copy icon: two overlapping pages -->
+  <g transform="translate(118,88)" filter="url(#glow)">
+    <rect x="34" y="0" width="118" height="148" rx="14" fill="none" stroke="#ff2a2a" stroke-width="7"/>
+    <rect x="0" y="34" width="118" height="148" rx="14" fill="#0d0d10" stroke="#f5f5f5" stroke-width="7"/>
+    <path d="M24 78h70M24 104h70M24 130h44" stroke="#f5f5f5" stroke-width="8" stroke-linecap="round"/>
+    <path d="M24 52h34" stroke="url(#accent)" stroke-width="8" stroke-linecap="round"/>
+  </g>
+
+  <text x="330" y="168" font-family="'Segoe UI', Arial, Helvetica, sans-serif"
+        font-size="96" font-weight="800" letter-spacing="-1" fill="#ffffff">Site<tspan fill="url(#accent)">Copy</tspan>Bot</text>
+  <text x="334" y="226" font-family="'Segoe UI', Arial, Helvetica, sans-serif"
+        font-size="31" font-weight="500" fill="#c9c9cf">Send a URL. Get the whole site back — source ZIP + live preview.</text>
+  <text x="334" y="278" font-family="'Segoe UI', Arial, Helvetica, sans-serif"
+        font-size="24" font-weight="600" fill="#8a8a93">NO CAPS · ALL PAGES · ALL SUBDOMAINS · FROM TELEGRAM</text>
+</svg>

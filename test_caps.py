@@ -26,10 +26,11 @@ class LegacyEnvMigrationTests(unittest.TestCase):
                   "MAX_FILE_MB": "15", "DEFAULT_MAX_PAGES": "30"}
         with patch.dict(os.environ, legacy):
             config = bot.Config.from_env()
-        self.assertEqual(config.max_files, 15000)
-        self.assertEqual(config.max_total_bytes, 2048 * 1024 * 1024)
-        self.assertEqual(config.max_file_bytes, 100 * 1024 * 1024)
-        self.assertEqual(config.default_max_pages, 1000)
+        # v4.4: legacy defaults migrate to unlimited (0 = no cap).
+        self.assertEqual(config.max_files, 0)
+        self.assertEqual(config.max_total_bytes, 0)
+        self.assertEqual(config.max_file_bytes, 0)
+        self.assertEqual(config.default_max_pages, 0)
 
     def test_non_legacy_explicit_values_respected(self):
         custom = {"MAX_FILES": "251", "MAX_TOTAL_MB": "61",
@@ -117,7 +118,7 @@ class PagePriorityCrawlTests(unittest.TestCase):
         self.assertGreater(result.stats["skipped"]["page_cap"], 0)
         self.assertEqual(result.stats["skipped"]["file_cap"], 0)
         self.assertTrue(any("سقف 3 صفحه" in f for f in result.failures))
-        self.assertTrue(any("/copyall https://example.com/ 5000" in f
+        self.assertTrue(any("بدون عدد (نامحدود)" in f
                             for f in result.failures))
 
     def test_no_suggestion_at_hard_page_cap(self):
@@ -147,6 +148,65 @@ class AssetQueueBoundTests(unittest.TestCase):
             # Duplicates are neither re-queued nor counted as skipped.
             downloader.enqueue(["https://example.com/a0.png"])
             self.assertEqual(downloader.queue_skipped, 5)
+
+
+class UnlimitedCapsTests(unittest.TestCase):
+    def test_defaults_unlimited(self):
+        config = bot.Config()
+        self.assertEqual(
+            (config.max_files, config.max_total_bytes, config.max_file_bytes,
+             config.max_asset_queue, config.max_subdomains,
+             config.default_max_pages, config.hard_max_pages),
+            (0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(bot.MAX_ASSET_QUEUE, 0)
+        self.assertEqual(bot.MAX_SUBDOMAINS, 0)
+
+    def test_current_legacy_defaults_migrate_to_unlimited(self):
+        legacy = {"MAX_FILES": "15000", "MAX_TOTAL_MB": "2048",
+                  "MAX_FILE_MB": "100", "DEFAULT_MAX_PAGES": "1000",
+                  "MAX_ASSET_QUEUE": "60000", "MAX_SUBDOMAINS": "100"}
+        with patch.dict(os.environ, legacy):
+            config = bot.Config.from_env()
+        self.assertEqual(
+            (config.max_files, config.max_total_bytes, config.max_file_bytes,
+             config.default_max_pages, config.max_asset_queue,
+             config.max_subdomains), (0, 0, 0, 0, 0, 0))
+
+    def test_explicit_positive_caps_still_respected(self):
+        env = {"MAX_FILES": "42", "MAX_TOTAL_MB": "7", "MAX_FILE_MB": "3",
+               "DEFAULT_MAX_PAGES": "9", "MAX_ASSET_QUEUE": "11",
+               "MAX_SUBDOMAINS": "2"}
+        with patch.dict(os.environ, env):
+            config = bot.Config.from_env()
+        self.assertEqual(config.max_files, 42)
+        self.assertEqual(config.max_total_bytes, 7 * 1024 * 1024)
+        self.assertEqual(config.max_file_bytes, 3 * 1024 * 1024)
+        self.assertEqual(config.default_max_pages, 9)
+        self.assertEqual(config.max_asset_queue, 11)
+        self.assertEqual(config.max_subdomains, 2)
+
+    def test_unlimited_copy_no_cap_skips(self):
+        pages = PagePriorityCrawlTests()._site(page_count=5, assets_per_page=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = bot.mirror_site_multi(
+                "https://example.com/", Path(tmp) / "site",
+                bot.Config(disk_reserve_bytes=0),
+                fetcher=lambda u, m: pages[u] if u in pages
+                else (_ for _ in ()).throw(bot.MirrorError("404")))
+        self.assertEqual(result.pages, 6)
+        self.assertEqual(result.stats["skipped"]["cap"], 0)
+        self.assertFalse(any("سقف" in f for f in result.failures))
+
+    def test_copyall_number_still_limits_pages(self):
+        pages = PagePriorityCrawlTests()._site(page_count=10, assets_per_page=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = bot.mirror_site_multi(
+                "https://example.com/", Path(tmp) / "site",
+                bot.Config(disk_reserve_bytes=0), max_pages=4,
+                fetcher=lambda u, m: pages[u] if u in pages
+                else (_ for _ in ()).throw(bot.MirrorError("404")))
+        self.assertEqual(result.pages, 4)
+        self.assertGreater(result.stats["skipped"]["page_cap"], 0)
 
 
 if __name__ == "__main__":

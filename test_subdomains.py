@@ -52,12 +52,12 @@ class HostMatchingTests(unittest.TestCase):
 
     def test_raised_caps(self):
         config = bot.Config(disk_reserve_bytes=0)
-        self.assertEqual(config.hard_max_pages, 5000)
-        self.assertEqual(config.default_max_pages, 1000)
-        self.assertEqual(config.max_files, 15000)
-        self.assertEqual(config.max_total_bytes, 2048 * 1024 * 1024)
-        self.assertEqual(config.max_file_bytes, 100 * 1024 * 1024)
-        self.assertEqual(bot.MAX_SUBDOMAINS, 100)
+        self.assertEqual(config.hard_max_pages, 0)
+        self.assertEqual(config.default_max_pages, 0)
+        self.assertEqual(config.max_files, 0)
+        self.assertEqual(config.max_total_bytes, 0)
+        self.assertEqual(config.max_file_bytes, 0)
+        self.assertEqual(bot.MAX_SUBDOMAINS, 0)
         with patch.dict(os.environ, {"DEFAULT_MAX_PAGES": "5000",
                                      "MAX_FILES": "9999"}):
             env_config = bot.Config.from_env()

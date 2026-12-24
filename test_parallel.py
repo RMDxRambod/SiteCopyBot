@@ -3,9 +3,8 @@
 
 Real case: example-site.com copy queued 4832 assets after 647 files at
 ~40 files/min sequentially; the user asked for caps raised so everything
-copies. Defaults now: 5000 hard pages / 1000 default, 15000 files,
-2 GB total, 100 MB per file, 100 subdomains, 8 parallel downloads,
-500 MB disk reserve guard.
+copies. v4.4: all copy caps unlimited by default (0 = no cap),
+8 parallel downloads, 500 MB disk reserve guard + preflight estimate.
 """
 
 import os
@@ -26,24 +25,24 @@ def asset(url, data=b"PNGDATA", ctype="image/png"):
 class ExhaustiveCapsTests(unittest.TestCase):
     def test_new_defaults(self):
         config = bot.Config()
-        self.assertEqual(config.hard_max_pages, 5000)
-        self.assertEqual(config.default_max_pages, 1000)
-        self.assertEqual(config.max_files, 15000)
-        self.assertEqual(config.max_total_bytes, 2048 * 1024 * 1024)
-        self.assertEqual(config.max_file_bytes, 100 * 1024 * 1024)
+        self.assertEqual(config.hard_max_pages, 0)
+        self.assertEqual(config.default_max_pages, 0)
+        self.assertEqual(config.max_files, 0)
+        self.assertEqual(config.max_total_bytes, 0)
+        self.assertEqual(config.max_file_bytes, 0)
         self.assertEqual(config.download_workers, 8)
-        self.assertEqual(bot.MAX_SUBDOMAINS, 100)
-        self.assertEqual(bot.MAX_ASSET_QUEUE, 60000)
+        self.assertEqual(bot.MAX_SUBDOMAINS, 0)
+        self.assertEqual(bot.MAX_ASSET_QUEUE, 0)
 
     def test_v42_defaults_in_env_migrate_up(self):
         legacy = {"MAX_FILES": "3000", "MAX_TOTAL_MB": "500",
                   "MAX_FILE_MB": "50", "DEFAULT_MAX_PAGES": "300"}
         with patch.dict(os.environ, legacy):
             config = bot.Config.from_env()
-        self.assertEqual(config.max_files, 15000)
-        self.assertEqual(config.max_total_bytes, 2048 * 1024 * 1024)
-        self.assertEqual(config.max_file_bytes, 100 * 1024 * 1024)
-        self.assertEqual(config.default_max_pages, 1000)
+        self.assertEqual(config.max_files, 0)
+        self.assertEqual(config.max_total_bytes, 0)
+        self.assertEqual(config.max_file_bytes, 0)
+        self.assertEqual(config.default_max_pages, 0)
 
     def test_non_default_explicit_respected_and_workers_clamped(self):
         env = {"MAX_FILES": "3001", "DEFAULT_MAX_PAGES": "301",

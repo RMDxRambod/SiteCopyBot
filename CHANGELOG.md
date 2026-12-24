@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.4.0
+- **No copy caps**: pages, files, total size, single-file size, asset queue and subdomains are unlimited by default (`0` = no limit). Explicit positive `.env` values still cap; legacy default values in old `.env` files migrate to unlimited. `/copyall <url> N` still limits pages when given.
+- **Preflight disk report**: on copy start the bot reports host free space + reserve; after crawling pages and before downloading assets it estimates total size via parallel HEAD requests, reports pages/files/estimated size/free space, and stops before downloading if site + preview + zip cannot fit. Unknown sizes proceed with the in-download disk guard as backstop.
+- 135 tests.
+
 ## v4.3.1
 - WordPress theme export fully audited: proper enqueue of site CSS/JS, menus, Loop templates (index/page/single/404), no duplicate title/charset, fixed asset-path rewriting (srcset/inline url), screenshot, expanded in-theme README + docs/wordpress-fa.md guide.
 

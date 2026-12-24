@@ -77,10 +77,6 @@ rem --- write .env ---
 >>.env echo # Safe defaults ^(edit if you know what you are doing^)
 >>.env echo PREVIEW_TTL_HOURS=2
 >>.env echo DOWNLOAD_TTL_HOURS=24
->>.env echo DEFAULT_MAX_PAGES=1000
->>.env echo MAX_FILES=15000
->>.env echo MAX_TOTAL_MB=2048
->>.env echo MAX_FILE_MB=100
 >>.env echo DOWNLOAD_WORKERS=8
 >>.env echo DISK_RESERVE_MB=500
 
