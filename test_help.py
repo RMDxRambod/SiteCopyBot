@@ -33,7 +33,8 @@ class HelpTextTests(unittest.TestCase):
     def test_menu_main_actions_first(self):
         rows = bot.main_menu_markup()["inline_keyboard"]
         self.assertEqual(rows[0][0]["callback_data"], "menu:copyall")
-        self.assertEqual(rows[-1][0]["callback_data"], "menu:help")
+        self.assertEqual(rows[-1][0]["callback_data"], "menu:resume")
+        self.assertEqual(rows[-1][-1]["callback_data"], "menu:help")
 
 
 if __name__ == "__main__":

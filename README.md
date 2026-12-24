@@ -200,6 +200,7 @@ Termux notes:
 | `/watch <url>`, `/watches` | Monitor a site for changes (optional auto re-copy) |
 | `/proxy` | Manual/auto free-proxy status (masked) |
 | `/myid`, `/menu`, `/help`, `/cancel` | Your Telegram ID, menu, help, abort current flow |
+- `/resume` — resume an interrupted copy after cancel/restart (downloaded files are kept)
 
 ## ⚙️ Configuration (`.env`)
 

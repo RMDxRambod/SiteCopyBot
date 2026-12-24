@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.3"
+VERSION = "4.5.4"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2624,6 +2624,30 @@ class CopyStatus:
                 pass  # monitoring must never break a copy
 
 
+class CopyCancelled(Exception):
+    """User cancelled; checkpoint state is saved for /resume."""
+
+
+def save_job_state(job_dir: Path, state: dict) -> None:
+    """Atomic checkpoint at data/jobs/<id>/state.json (v4.5.4)."""
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        state = dict(state, saved_at=time.time())
+        tmp = job_dir / "state.json.tmp"
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, job_dir / "state.json")
+    except Exception:
+        pass  # checkpointing must never break a copy
+
+
+def load_job_state(job_dir: Path) -> dict | None:
+    try:
+        state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 class AssetDownloader:
     """Shared asset queue for single-page and multi-page mirrors.
 
@@ -2676,6 +2700,12 @@ class AssetDownloader:
         self.status = status
         self._in_flight = 0
         self._last_heartbeat = time.time()
+        self.cancel_event = None
+        self.checkpoint_hook = None
+        self._last_checkpoint = 0.0
+        self._last_progress_count = 0
+        self._last_progress_time = time.time()
+        self._tail_rotated_at = 0.0
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -2710,8 +2740,72 @@ class AssetDownloader:
                                    files_remaining=remaining,
                                    bytes=total_bytes, failures=failures,
                                    force=force)
+            if done != self._last_progress_count:
+                self._last_progress_count = done
+                self._last_progress_time = now
+            self._maybe_checkpoint()
             try:
                 self.progress(done, remaining)
+            except Exception:
+                pass
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            queue = list(self.queue) + [u for _, _, u in sorted(self._delayed)]
+            return {
+                "queue": queue, "mapping": dict(self.mapping),
+                "used_paths": dict(self.used_paths),
+                "css_files": [[u, l] for u, l, _ in self.css_files],
+                "js_files": [[u, l] for u, l, _ in self.js_files],
+                "failures": list(self.failures),
+                "total_bytes": self.total_bytes, "base_bytes": self.base_bytes,
+                "reserved_files": self.reserved_files,
+                "content_hashes": dict(self.content_hashes),
+                "deduped": self.deduped, "requests": self.requests,
+                "cap_skipped": self.cap_skipped,
+                "queue_skipped": self.queue_skipped,
+                "completed": self._completed,
+            }
+
+    def restore(self, state: dict) -> None:
+        with self._lock:
+            self.mapping = dict(state.get("mapping") or {})
+            self.used_paths = dict(state.get("used_paths") or {})
+            self.failures = list(state.get("failures") or [])
+            self.total_bytes = int(state.get("total_bytes") or 0)
+            self.base_bytes = int(state.get("base_bytes") or 0)
+            self.reserved_files = int(state.get("reserved_files") or 0)
+            self.content_hashes = dict(state.get("content_hashes") or {})
+            self.deduped = int(state.get("deduped") or 0)
+            self.requests = int(state.get("requests") or 0)
+            self.cap_skipped = int(state.get("cap_skipped") or 0)
+            self.queue_skipped = int(state.get("queue_skipped") or 0)
+            self._completed = int(state.get("completed") or 0)
+            # Done files are never re-downloaded; only remaining queue.
+            self.seen = set(self.mapping)
+            self.queue = deque(u for u in (state.get("queue") or [])
+                                 if u not in self.mapping)
+            self.queued = set(self.queue)
+            self.css_files = []
+            self.js_files = []
+            for key, target in (("css_files", self.css_files),
+                                ("js_files", self.js_files)):
+                for url, local in state.get(key) or []:
+                    try:
+                        text = (self.dest_dir / local).read_text(
+                            encoding="utf-8", errors="replace")
+                    except OSError:
+                        text = ""
+                    target.append((url, local, text))
+
+    def _maybe_checkpoint(self, force: bool = False) -> None:
+        if not self.checkpoint_hook:
+            return
+        now = time.time()
+        if force or now - self._last_checkpoint >= 5:
+            self._last_checkpoint = now
+            try:
+                self.checkpoint_hook()
             except Exception:
                 pass
 
@@ -2882,6 +2976,32 @@ class AssetDownloader:
                 if now - self._last_heartbeat >= _HEARTBEAT_SEC:
                     self._last_heartbeat = now
                     self._report_progress(force=True)
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    if pending:
+                        wait(pending)
+                        pending = set()
+                    with self._lock:
+                        while self._delayed:
+                            _, _, u = heapq.heappop(self._delayed)
+                            self.queue.append(u)
+                    self._maybe_checkpoint(force=True)
+                    raise CopyCancelled()
+                # Tail stall: no progress 60s -> rotate proxy fast and
+                # force remaining through in parallel (v4.5.4).
+                if now - self._last_progress_time >= 60 and \
+                        now - self._tail_rotated_at >= 60:
+                    with self._lock:
+                        remaining_tail = len(self.queue) + len(self._delayed)
+                    if remaining_tail:
+                        self._tail_rotated_at = now
+                        try:
+                            if auto_proxy_active():
+                                rotate_auto_proxy()
+                            elif get_manual_proxy() is None:
+                                activate_auto_proxy(self.main_host, 443)
+                        except Exception:
+                            pass
+                        self._maybe_checkpoint(force=True)
                 with self._lock:
                     # Move due delayed requeues back to the main queue.
                     while self._delayed and self._delayed[0][0] <= now:
@@ -3145,6 +3265,20 @@ def _write_info_file(dest_dir: Path, final_url: str, file_count: int,
     (dest_dir / "_site-copy-info.txt").write_text("\n".join(info_lines), encoding="utf-8")
 
 
+def _options_dict(options) -> dict:
+    return {k: getattr(options, k) for k in
+            ("max_depth", "exclude_patterns", "strip_junk",
+             "optimize_images", "dedupe", "cleanup_unused")}
+
+
+def _options_from(data: dict | None):
+    options = CopyOptions()
+    for k, v in (data or {}).items():
+        if hasattr(options, k):
+            setattr(options, k, v)
+    return options
+
+
 def mirror_site(
     start_url: str,
     dest_dir: Path,
@@ -3159,35 +3293,76 @@ def mirror_site(
     connect_progress=None,
     auto_proxy_progress=None,
     allow_auto_proxy: bool = True,
+    checkpoint_dir: Path | None = None, cancel_event=None,
+    resume_state: dict | None = None, partial: bool = False,
+    job_meta: dict | None = None,
 ) -> MirrorResult:
     """Download one page + its referenced assets into dest_dir."""
     fetch = fetcher or fetch_url
-    options = options or CopyOptions()
+    options = options or (_options_from(resume_state.get("options"))
+                          if resume_state else CopyOptions())
     dest_dir.mkdir(parents=True, exist_ok=True)
     ensure_disk_space(dest_dir, config)
-    final_url, html_text, main_bytes = _fetch_main_page(
-        fetch, start_url, config, html_override, connect_progress,
-        auto_proxy_progress, allow_auto_proxy)
+    spool_dir = dest_dir / "_pages_tmp"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    if resume_state:
+        final_url = resume_state["final_url"]
+        html_text = (spool_dir / "0.html").read_text(encoding="utf-8")
+        main_bytes = int(resume_state.get("page_bytes") or len(html_text.encode()))
+        junk_removed = int(resume_state.get("junk_removed") or 0)
+    else:
+        final_url, html_text, main_bytes = _fetch_main_page(
+            fetch, start_url, config, html_override, connect_progress,
+            auto_proxy_progress, allow_auto_proxy)
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
-    junk_removed = 0
-    if options.strip_junk:
-        html_text, junk_removed = strip_junk_html(html_text)
-
+    if not resume_state:
+        junk_removed = 0
+        if options.strip_junk:
+            html_text, junk_removed = strip_junk_html(html_text)
+        (spool_dir / "0.html").write_text(html_text, encoding="utf-8")
     status = CopyStatus(config, main_host)
     status.update(phase="pages", pages_done=1, pages_remaining=0, force=True)
     downloader = AssetDownloader(dest_dir, config, main_host, fetch, progress,
                                  options, status=status)
-    downloader.used_paths["index.html"] = final_url
-    downloader.base_bytes = main_bytes
-    downloader.reserved_files = 1
-    downloader.enqueue(collect_html_assets(html_text, final_url))
-    run_preflight(dest_dir, config, pages=1, page_bytes=main_bytes,
-                  queued_urls=list(downloader.queue),
-                  head_fetcher=head_fetcher if head_fetcher is not None
-                  else (head_content_length if fetcher is None else None),
-                  callback=preflight, status=status,
-                  heartbeat=preflight_progress)
-    downloader.process()
+    downloader.cancel_event = cancel_event
+    def _save_single(phase="files", done=False):
+        if checkpoint_dir is not None:
+            save_job_state(checkpoint_dir, {
+                **(job_meta or {}), "mode": "copy", "source_url": start_url,
+                "final_url": final_url, "phase": phase,
+                "status": "done" if done else "incomplete",
+                "options": _options_dict(options), "page_bytes": main_bytes,
+                "junk_removed": junk_removed,
+                "pages": [[final_url, "index.html", "0.html"]],
+                "downloader": downloader.snapshot(),
+                "failures": list(downloader.failures)})
+    downloader.checkpoint_hook = _save_single
+    if resume_state:
+        downloader.restore(resume_state.get("downloader") or {})
+    else:
+        downloader.used_paths["index.html"] = final_url
+        downloader.base_bytes = main_bytes
+        downloader.reserved_files = 1
+        downloader.enqueue(collect_html_assets(html_text, final_url))
+        _save_single()
+    if not resume_state and not partial:
+        run_preflight(dest_dir, config, pages=1, page_bytes=main_bytes,
+                      queued_urls=list(downloader.queue),
+                      head_fetcher=head_fetcher if head_fetcher is not None
+                      else (head_content_length if fetcher is None else None),
+                      callback=preflight, status=status,
+                      heartbeat=preflight_progress)
+    if partial:
+        downloader.failures.append(
+            f"{len(downloader.queue)} فایل باقی‌مانده در خروجی ناقص نیامد.")
+        downloader.queue.clear(); downloader.queued.clear()
+    else:
+        try:
+            downloader.process()
+        except CopyCancelled:
+            _save_single()
+            raise
+    _save_single(phase="finalize")
     failures = list(downloader.failures)
     file_cap_skipped = downloader.queue_skipped + downloader.cap_skipped
     if config.max_files > 0 and downloader._file_slots_full():
@@ -3219,6 +3394,7 @@ def mirror_site(
     status.update(phase="done", state="done", files_done=file_count,
                   files_remaining=0, bytes=total_bytes,
                   failures=len(failures), force=True)
+    _save_single(phase="done", done=True)
     return MirrorResult(
         final_url=final_url,
         file_count=file_count,
@@ -3304,6 +3480,9 @@ def mirror_site_multi(
     connect_progress=None,
     auto_proxy_progress=None,
     allow_auto_proxy: bool = True,
+    checkpoint_dir: Path | None = None, cancel_event=None,
+    resume_state: dict | None = None, partial: bool = False,
+    job_meta: dict | None = None,
 ) -> MirrorResult:
     """Copy a whole site exhaustively: BFS over internal links including
     subdomains of the same registrable domain, sitemaps (incl. robots.txt
@@ -3313,7 +3492,10 @@ def mirror_site_multi(
     _subdomains/<host>/..., main-host pages keep their classic paths.
     """
     fetch = fetcher or fetch_url
-    options = options or CopyOptions()
+    options = options or (_options_from(resume_state.get("options"))
+                          if resume_state else CopyOptions())
+    if resume_state and max_pages is None:
+        max_pages = resume_state.get("max_pages")
     dest_dir.mkdir(parents=True, exist_ok=True)
     if max_pages is None:
         max_pages = config.default_max_pages
@@ -3324,16 +3506,22 @@ def mirror_site_multi(
         max_pages = config.hard_max_pages
     ensure_disk_space(dest_dir, config)
 
-    final_url, start_html, start_bytes = _fetch_main_page(
-        fetch, start_url, config, html_override, connect_progress,
-        auto_proxy_progress, allow_auto_proxy
-    )
+    if resume_state:
+        final_url = resume_state["final_url"]
+        _spool0 = dest_dir / "_pages_tmp" / "0.html"
+        start_html = _spool0.read_text(encoding="utf-8")
+        start_bytes = int(resume_state.get("start_bytes") or len(start_html.encode()))
+    else:
+        final_url, start_html, start_bytes = _fetch_main_page(
+            fetch, start_url, config, html_override, connect_progress,
+            auto_proxy_progress, allow_auto_proxy
+        )
     main_host = (urllib.parse.urlparse(final_url).hostname or "").lower()
     main_canonical = canonical_host(main_host)
     start_normalized = normalize_page_url(final_url)
 
-    junk_removed = [0]
-    if options.strip_junk:
+    junk_removed = [int((resume_state or {}).get("junk_removed") or 0)]
+    if options.strip_junk and not resume_state:
         start_html, removed = strip_junk_html(start_html)
         junk_removed[0] += removed
     status = CopyStatus(config, main_host)
@@ -3365,6 +3553,10 @@ def mirror_site_multi(
                           pages_remaining=len(page_queue),
                           bytes=page_bytes + downloader.total_bytes,
                           force=force)
+            try:
+                _save_multi()
+            except Exception:
+                pass
             if page_progress:
                 try:
                     page_progress({
@@ -3465,10 +3657,51 @@ def mirror_site_multi(
             "feed_urls": collect_feed_urls(html_text, result.final_url),
         }
 
-    add_page(start_normalized, start_html, start_bytes, force_index=True)
-    enqueue_links(start_html, final_url, 1)
-    sitemap_checked.add(main_canonical)
-    discovery_queue.append(("sitemap", final_url, 1, True))
+    downloader.cancel_event = cancel_event
+    _phase = [(resume_state or {}).get("phase") or "pages"]
+    def _save_multi(done=False):
+        if checkpoint_dir is None:
+            return
+        save_job_state(checkpoint_dir, {
+            **(job_meta or {}), "mode": "copyall", "source_url": start_url,
+            "final_url": final_url, "phase": _phase[0],
+            "status": "done" if done else "incomplete",
+            "max_pages": max_pages, "options": _options_dict(options),
+            "start_bytes": start_bytes, "junk_removed": junk_removed[0],
+            "pages": [[u, l, sp.name] for u, l, sp in page_html],
+            "pages_map": dict(pages), "used_page_paths": dict(used_page_paths),
+            "page_queue": [list(x) for x in page_queue],
+            "discovery_queue": [list(x) for x in discovery_queue],
+            "queued_pages": sorted(queued_pages),
+            "host_pages": dict(host_pages), "page_bytes": page_bytes,
+            "failures": list(failures), "skipped": dict(skipped),
+            "sub_hosts": sorted(sub_hosts),
+            "sitemap_checked": sorted(sitemap_checked),
+            "feeds_checked": sorted(feeds_checked),
+            "downloader": downloader.snapshot()})
+    downloader.checkpoint_hook = _save_multi
+    if resume_state:
+        pages.update(resume_state.get("pages_map") or {})
+        used_page_paths.update(resume_state.get("used_page_paths") or {})
+        for u, l, sp in resume_state.get("pages") or []:
+            page_html.append((u, l, spool_dir / sp))
+        page_queue.extend(tuple(x) for x in resume_state.get("page_queue") or [])
+        discovery_queue.extend(tuple(x) for x in resume_state.get("discovery_queue") or [])
+        queued_pages.update(resume_state.get("queued_pages") or [])
+        host_pages.update(resume_state.get("host_pages") or {})
+        page_bytes = int(resume_state.get("page_bytes") or 0)
+        failures.extend(resume_state.get("failures") or [])
+        skipped.update(resume_state.get("skipped") or {})
+        sub_hosts.update(resume_state.get("sub_hosts") or [])
+        sitemap_checked.update(resume_state.get("sitemap_checked") or [])
+        feeds_checked.update(resume_state.get("feeds_checked") or [])
+        downloader.restore(resume_state.get("downloader") or {})
+    else:
+        add_page(start_normalized, start_html, start_bytes, force_index=True)
+        enqueue_links(start_html, final_url, 1)
+        sitemap_checked.add(main_canonical)
+        discovery_queue.append(("sitemap", final_url, 1, True))
+        _save_multi()
 
     page_workers = min(64, max(1, int(
         getattr(config, "page_workers", 12) or 1)))
@@ -3477,6 +3710,11 @@ def mirror_site_multi(
         pending: dict = {}          # future -> (kind, url, depth)
         pending_pages = 0
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _save_multi()
+                raise CopyCancelled()
+            if partial:
+                break
             # Discovery first (it feeds the page queue), then pages up to
             # the worker count and the page cap (in-flight pages count
             # against the cap so parallel workers cannot overshoot it).
@@ -3571,16 +3809,27 @@ def mirror_site_multi(
         failures.append(note)
     maybe_page_progress(force=True)
 
+    _phase[0] = "files"
+    _save_multi()
     downloader.base_bytes = page_bytes
     downloader.reserved_files = len(set(pages.values()))
-    preflight_report = run_preflight(
+    preflight_report = {} if (resume_state or partial) else run_preflight(
         dest_dir, config, pages=len(page_html), page_bytes=page_bytes,
         queued_urls=list(downloader.queue),
         head_fetcher=head_fetcher if head_fetcher is not None
         else (head_content_length if fetcher is None else None),
         callback=preflight, status=status,
-        heartbeat=preflight_progress)
-    downloader.process()
+                  heartbeat=preflight_progress)
+    if partial:
+        failures.append(f"{len(downloader.queue)} فایل باقی‌مانده در خروجی ناقص نیامد.")
+        downloader.queue.clear(); downloader.queued.clear()
+    else:
+        try:
+            downloader.process()
+        except CopyCancelled:
+            _save_multi()
+            raise
+    _phase[0] = "finalize"; _save_multi()
     failures.extend(downloader.failures)
     file_cap_skipped = downloader.queue_skipped + downloader.cap_skipped
     if config.max_files > 0 and downloader._file_slots_full():
@@ -3641,6 +3890,7 @@ def mirror_site_multi(
         extra_lines=[f"Pages: {page_count}"] + host_lines
         + [f"- {u}" for u, _, _ in page_html[:1000]],
     )
+    _phase[0] = "done"; _save_multi(done=True)
     return MirrorResult(
         final_url=final_url,
         file_count=file_count,
@@ -6368,7 +6618,7 @@ START_TEXT = (
 COMMANDS = (
     "/start", "/menu", "/help", "/copy", "/copyall", "/copyjs",
     "/login", "/cookies", "/history", "/previews",
-    "/watch", "/watches", "/schedule", "/schedules", "/proxy", "/cancel",
+    "/watch", "/watches", "/schedule", "/schedules", "/proxy", "/cancel", "/resume",
 )
 HIDDEN_COMMANDS = ("/start", "/menu")
 
@@ -6393,6 +6643,7 @@ HELP_TEXT = (
     "حذف کوکی: /cookies clear example.com\n\n"
     "🗂 فایل‌ها و پیش‌نمایش\n"
     "/history — تاریخچه کپی‌ها و کپی دوباره\n"
+    "/resume — ادامه کپی ناتمام (فایل‌های گرفته‌شده حفظ می‌شن)\n"
     "/previews — پیش‌نمایش‌های روی هاست و حذفشون\n\n"
     "🛠 ابزارها\n"
     "/watch آدرس — خبرم کن وقتی سایت عوض شد (recopy = کپی خودکار)\n"
@@ -6418,7 +6669,8 @@ def main_menu_markup() -> dict:
          {"text": "🍪 کوکی‌ها", "callback_data": "menu:cookies"}],
         [{"text": "👀 مانیتور تغییر", "callback_data": "menu:watch"},
          {"text": "⏰ بکاپ خودکار", "callback_data": "menu:schedule"}],
-        [{"text": "❓ راهنما", "callback_data": "menu:help"}],
+        [{"text": "▶️ ادامه کپی ناتمام", "callback_data": "menu:resume"},
+         {"text": "❓ راهنما", "callback_data": "menu:help"}],
     ]}
 
 
@@ -6434,6 +6686,8 @@ class TelegramBot:
         self._last_start: dict[int, float] = {}
         self._waiting: dict[int, str] = {}  # user_id -> copy|...|login_url|login_user|login_pass
         self._login_pending: dict[int, dict] = {}  # user_id -> {url, username}; memory only
+        self._cancel_events: dict[int, threading.Event] = {}
+        self._active_jobs: dict[int, str] = {}
         data_dir = BASE_DIR / "data"
         self.history_store = JsonStore(data_dir / "history.json", {})
         self.schedule_store = JsonStore(data_dir / "schedules.json", [])
@@ -6636,7 +6890,18 @@ class TelegramBot:
         if command == "/cancel":
             self._waiting.pop(user_id, None)
             self._login_pending.pop(user_id, None)
-            self.send_message(chat_id, "لغو شد ✅", main_menu_markup())
+            event = self._cancel_events.get(user_id)
+            if event is not None:
+                event.set()
+                self.send_message(
+                    chat_id,
+                    "دارم متوقفش می‌کنم… ⏳ فایل‌های گرفته‌شده حفظ می‌شن؛ "
+                    "با /resume ادامه‌ش بده یا همینا رو زیپ کن.")
+            else:
+                self.send_message(chat_id, "لغو شد ✅", main_menu_markup())
+            return
+        if command == "/resume":
+            self._start_resume(chat_id, user_id, args.strip() or None)
             return
         if command == "/watch":
             self._handle_watch_command(chat_id, user_id, args)
@@ -6694,6 +6959,13 @@ class TelegramBot:
             self._deny(chat_id, user_id)
             return
 
+        if data == "menu:resume":
+            self._start_resume(chat_id, user_id)
+        elif data.startswith("resume:"):
+            self._start_resume(chat_id, user_id, data.split(":", 1)[1])
+        elif data.startswith("partial:"):
+            self._start_resume(chat_id, user_id, data.split(":", 1)[1],
+                               partial=True)
         if data == "menu:help":
             self.send_message(chat_id, HELP_TEXT, main_menu_markup())
         elif data == "menu:history":
@@ -7475,6 +7747,9 @@ class TelegramBot:
                     now = time.time()
                     for child in self.jobs_dir.iterdir():
                         if child.is_dir() and not child.is_symlink():
+                            _st = load_job_state(child)
+                            if _st and _st.get("status") != "done":
+                                continue  # resumable: never auto-delete
                             if now - child.stat().st_mtime > ttl:
                                 shutil.rmtree(child, ignore_errors=True)
             except Exception as exc:
@@ -7482,6 +7757,43 @@ class TelegramBot:
             time.sleep(600)
 
     # -- copy flow --------------------------------------------------------------
+    def _find_resumable(self, user_id: int, job_id: str | None = None):
+        candidates = []
+        if job_id:
+            job_dir = self._job_dir_for(job_id, user_id)
+            if job_dir is not None:
+                candidates = [(job_id, job_dir)]
+        elif self.jobs_dir.exists():
+            for child in self.jobs_dir.iterdir():
+                if child.is_dir() and self._job_dir_for(child.name, user_id):
+                    candidates.append((child.name, child))
+        best = None
+        for jid, job_dir in candidates:
+            state = load_job_state(job_dir)
+            if state and state.get("status") != "done":
+                if best is None or state.get("saved_at", 0) > best[2].get("saved_at", 0):
+                    best = (jid, job_dir, state)
+        return best
+
+    def _start_resume(self, chat_id: int, user_id: int,
+                      job_id: str | None = None, partial: bool = False) -> None:
+        found = self._find_resumable(user_id, job_id)
+        if not found:
+            self.send_message(chat_id, "کپی ناتمامی پیدا نشد.", main_menu_markup())
+            return
+        jid, job_dir, state = found
+        if not self._try_acquire(chat_id, user_id):
+            return
+        threading.Thread(
+            target=self._copy_job,
+            args=(chat_id, user_id, state.get("mode") or "copyall",
+                  state.get("source_url") or state.get("final_url") or "",
+                  state.get("max_pages"), False,
+                  _options_from(state.get("options"))),
+            kwargs={"resume_state": state, "existing_job_id": jid,
+                    "partial": partial},
+            daemon=True).start()
+
     def _start_copy(self, chat_id: int, user_id: int, mode: str, args: str) -> None:
         url, max_pages, options = parse_copy_args(args)
         if not url:
@@ -7503,9 +7815,19 @@ class TelegramBot:
         ).start()
 
     def _copy_job(self, chat_id: int, user_id: int, mode: str, url: str,
-                  max_pages: int | None, scheduled: bool, options=None) -> None:
+                  max_pages: int | None, scheduled: bool, options=None,
+                  resume_state: dict | None = None,
+                  existing_job_id: str | None = None,
+                  partial: bool = False) -> None:
         options = options or CopyOptions()
-        job_id, job_dir = self._new_job(user_id, "copy")
+        if existing_job_id:
+            job_id = existing_job_id
+            job_dir = self.jobs_dir / job_id
+        else:
+            job_id, job_dir = self._new_job(user_id, "copy")
+        cancel_event = threading.Event()
+        self._cancel_events[user_id] = cancel_event
+        self._active_jobs[user_id] = job_id
         site_dir = job_dir / "site"
         acquired = not scheduled  # scheduled runs bypass the per-user lock
         try:
@@ -7612,6 +7934,9 @@ class TelegramBot:
                     connect_progress=connect_progress,
                     auto_proxy_progress=auto_proxy_progress,
                     allow_auto_proxy=allow_auto_proxy,
+                    checkpoint_dir=job_dir, cancel_event=cancel_event,
+                    resume_state=resume_state, partial=partial,
+                    job_meta={"user_id": user_id, "job_id": job_id},
                 )
             else:
                 result = mirror_site(
@@ -7623,6 +7948,9 @@ class TelegramBot:
                     connect_progress=connect_progress,
                     auto_proxy_progress=auto_proxy_progress,
                     allow_auto_proxy=allow_auto_proxy,
+                    checkpoint_dir=job_dir, cancel_event=cancel_event,
+                    resume_state=resume_state, partial=partial,
+                    job_meta={"user_id": user_id, "job_id": job_id},
                 )
 
             host = urllib.parse.urlparse(result.final_url).hostname or "site"
@@ -7745,6 +8073,21 @@ class TelegramBot:
                     chat_id, progress_id,
                     "کپی به‌خاطر کمبود فضای هاست شروع نشد ❌ گزارش پیش‌بررسی رو بالا فرستادم.")
             shutil.rmtree(job_dir, ignore_errors=True)
+        except CopyCancelled:
+            state = load_job_state(job_dir) or {}
+            dl = state.get("downloader") or {}
+            done_files = len(dl.get("mapping") or {})
+            remaining = len(dl.get("queue") or [])
+            markup = {"inline_keyboard": [[
+                {"text": "▶️ ادامه کپی", "callback_data": f"resume:{job_id}"},
+                {"text": "📦 همینا رو زیپ کن", "callback_data": f"partial:{job_id}"},
+            ]]}
+            self.send_message(
+                chat_id,
+                f"متوقف شد ⏸ {done_files} فایل گرفته‌شده حفظ شد، "
+                f"{remaining} مورد مونده.\n"
+                "ادامه بده (/resume) یا همینا رو زیپ کن:",
+                markup)
         except MirrorError as exc:
             self.send_message(chat_id, f"نشد ❌\n{exc}")
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -7755,6 +8098,8 @@ class TelegramBot:
         finally:
             # Successful jobs stay on disk until JOB_TTL_HOURS so the FTP
             # upload button keeps working; the cleanup loop removes them.
+            self._cancel_events.pop(user_id, None)
+            self._active_jobs.pop(user_id, None)
             if acquired:
                 self._release(user_id)
 

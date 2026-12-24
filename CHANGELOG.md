@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.5.4
+- **Resume/checkpoint**: copy jobs persist state to `data/jobs/<id>/state.json` periodically and on cancel (source, pages, asset queue done/remaining, failures). `/cancel` now really stops the job and offers «▶️ ادامه کپی» / «📦 همینا رو زیپ کن»; `/resume` (and the menu button) continues the same job after cancel or bot restart, downloading only remaining files, then finalizes preview+zip with ALL files. Partial finalize zips what was downloaded. Resumable jobs are never auto-deleted by cleanup.
+- **Tail stall**: 60s without progress rotates the auto proxy (or activates the pool) automatically.
+- 240 tests.
+
 ## v4.5.3
 - **Proxy-first on Connection refused**: when the origin refuses the host IP at copy start, the bot now goes **straight to the auto free-proxy search** — the progress message switches immediately to «🔎 دارم پروکسی سالم پیدا می‌کنم…» (wired through a context var so activation deep inside `fetch_url` also shows it) — instead of sitting in direct backoff («تلاش 5، حدود 30 ثانیه دیگه»). Direct retry with backoff only runs if **no working proxy was found**. Failed proxy searches are negative-cached for 120s per host so retry attempts don't each re-run a ~60s search; an already-active proxy rotates before any new search.
 - **Root cause**: a stored login cookie (saved under the parent domain, e.g. from `user.example.com`) blanket-disabled auto-proxy for the whole site, so a blocked IP never triggered the pool. Login sessions no longer disable it: credentialed requests still bypass free proxies, but on refusal the fetcher activates the pool and retries **publicly without credentials**; once the proxy is active, page/asset/HEAD fetches drop the login header instead of leaking it.
