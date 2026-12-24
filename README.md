@@ -27,6 +27,30 @@ every page, every subdomain, every asset — *all the way*. 🔥
 
 ---
 
+## 🚀 New here? Start here
+
+Never programmed before? No problem:
+**[the absolute-beginner guide](docs/START-HERE-fa.md)** (Persian, click-by-click
+for Windows / Termux / cPanel, with a troubleshooting table) takes you to your
+first copy.
+
+One-click install — it asks for your token + ID, writes `.env` and starts the bot:
+
+```bash
+# Linux / macOS / Termux
+bash install.sh
+```
+
+```bat
+:: Windows — or just double-click install.bat
+install.bat
+```
+
+⚠️ In Iran, on a computer or phone the **VPN must stay ON** or the bot cannot
+reach Telegram. On a foreign host/VPS no VPN is needed.
+
+---
+
 ## ⚡ Why
 
 You designed a site, the client changes hosts, and now you need the front-end
