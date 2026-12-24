@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.2"
+VERSION = "4.5.3"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -599,6 +599,16 @@ _AUTO_PROXY_CACHE: dict[str, tuple[float, list[ProxyConfig]]] = {}
 # When set (credentialed request), auto free proxies are bypassed: login
 # cookies / Authorization must NEVER travel through an untrusted proxy.
 _BYPASS_AUTO_PROXY = contextvars.ContextVar("bypass_auto_proxy", default=False)
+# v4.5.3: progress callback for auto-proxy search triggered deep inside
+# fetch_url, so the FIRST Connection refused switches the progress
+# message to «دارم پروکسی سالم پیدا می‌کنم» immediately instead of
+# silently searching / direct-retrying with the old message.
+_AUTO_PROXY_PROGRESS = contextvars.ContextVar(
+    "auto_proxy_progress", default=None)
+# Negative cache: a failed proxy search is not re-run on every retry
+# attempt (fetch_url x3 + initial retry would each re-search ~60s).
+_AUTO_PROXY_NEGATIVE: dict[str, float] = {}
+_AUTO_PROXY_NEGATIVE_TTL = 120.0
 
 # User-supplied seed proxies (public free list) — tested first.
 _AUTO_PROXY_SEEDS = (
@@ -758,6 +768,10 @@ def find_auto_proxies(target_host: str, target_port: int = 443,
         cached = _AUTO_PROXY_CACHE.get(target_host)
     if cached and time.time() - cached[0] < _AUTO_PROXY_CACHE_TTL and cached[1]:
         return list(cached[1])
+    with _AUTO_PROXY_LOCK:
+        negative_at = _AUTO_PROXY_NEGATIVE.get(target_host, 0.0)
+    if time.time() - negative_at < _AUTO_PROXY_NEGATIVE_TTL:
+        return []  # searched recently, none worked: don't re-search
     if progress:
         try:
             progress()
@@ -803,9 +817,12 @@ def find_auto_proxies(target_host: str, target_port: int = 443,
             pool.shutdown(wait=False, cancel_futures=True)
     working.sort(key=lambda item: item[0])
     result = [cfg for _elapsed, cfg in working]
-    if result:
-        with _AUTO_PROXY_LOCK:
+    with _AUTO_PROXY_LOCK:
+        if result:
             _AUTO_PROXY_CACHE[target_host] = (time.time(), list(result))
+            _AUTO_PROXY_NEGATIVE.pop(target_host, None)
+        else:
+            _AUTO_PROXY_NEGATIVE[target_host] = time.time()
     return result
 
 
@@ -837,7 +854,9 @@ def rotate_auto_proxy() -> ProxyConfig | None:
     if not rest and target:
         with _AUTO_PROXY_LOCK:
             _AUTO_PROXY_CACHE.pop(target, None)
-        return activate_auto_proxy(target)
+            _AUTO_PROXY_NEGATIVE.pop(target, None)
+        return activate_auto_proxy(
+            target, progress=_AUTO_PROXY_PROGRESS.get())
     with _AUTO_PROXY_LOCK:
         _AUTO_PROXY_POOL = rest
         _AUTO_PROXY_CURRENT = rest[0] if rest else None
@@ -1531,7 +1550,9 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
                         host = urllib.parse.urlparse(url).hostname or ""
                         port = 443 if url.lower().startswith("https:") else 80
                         if host:
-                            activate_auto_proxy(host, port)
+                            activate_auto_proxy(
+                                host, port,
+                                progress=_AUTO_PROXY_PROGRESS.get())
                 delay = min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0, 0.2)
                 retry_after = getattr(exc, "retry_after", None)
                 if retry_after:
@@ -3019,6 +3040,24 @@ def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
     deadline = time.time() + _INITIAL_RETRY_DEADLINE_SEC
     attempt = 0
     tried_auto = auto_proxy_active()
+    # v4.5.3: Connection refused = IP blocked -> go STRAIGHT to the
+    # auto-proxy search (progress message switches immediately, via
+    # the context var fetch_url reads). Direct backoff retry below
+    # only runs when no working proxy was found.
+    progress_token = _AUTO_PROXY_PROGRESS.set(auto_proxy_progress)
+    try:
+        return _fetch_initial_loop(
+            fetch, start_url, config, connect_progress,
+            auto_proxy_progress, allow_auto_proxy, target_host,
+            target_port, deadline, tried_auto)
+    finally:
+        _AUTO_PROXY_PROGRESS.reset(progress_token)
+
+
+def _fetch_initial_loop(fetch, start_url, config, connect_progress,
+                        auto_proxy_progress, allow_auto_proxy,
+                        target_host, target_port, deadline, tried_auto):
+    attempt = 0
     while True:
         try:
             return fetch(start_url, config.max_file_bytes)
@@ -3027,17 +3066,21 @@ def _fetch_initial_with_retry(fetch, start_url: str, config: Config,
                          or _transient_status(exc) is not None)
             if not retryable:
                 raise
-            # Direct blocked -> find a free proxy before long backoff.
-            if allow_auto_proxy and not tried_auto \
-                    and get_manual_proxy() is None \
+            # Blocked/refused -> proxy FIRST, before any direct sleep.
+            if allow_auto_proxy and get_manual_proxy() is None \
                     and _AUTO_PROXY_MODE != "off" \
                     and (_is_conn_refused(exc) or _is_congestion(exc)):
-                tried_auto = True
-                if activate_auto_proxy(target_host, target_port,
-                                       progress=auto_proxy_progress):
-                    continue
-            if auto_proxy_active() and ("پراکسی" in str(exc)
-                                        or _is_conn_refused(exc)):
+                if auto_proxy_active():
+                    if rotate_auto_proxy():
+                        continue
+                elif not tried_auto:
+                    tried_auto = True
+                    if activate_auto_proxy(
+                            target_host, target_port,
+                            progress=auto_proxy_progress):
+                        continue
+                    # No proxy found -> fall through to direct retry.
+            elif auto_proxy_active() and "پراکسی" in str(exc):
                 if rotate_auto_proxy():
                     continue
             if time.time() >= deadline:
@@ -4471,13 +4514,58 @@ def make_cookie_fetcher(cookies_by_domain: dict, base_fetch=None):
 
     def fetch(url: str, max_bytes: int):
         header = cookie_header_for(url, cookies_by_domain)
+        if header and base is fetch_url and auto_proxy_active():
+            # v4.5.3: direct IP blocked, auto proxy already active ->
+            # fetch PUBLICLY via proxy. Credentials NEVER go through
+            # a free proxy, so the login header is dropped here.
+            return fetch_url(url, max_bytes)
         if header and base is fetch_url:
             # API logins may yield a bearer token instead of a cookie;
             # it is stored with a marker prefix in the same store.
             if header.startswith("__bearer__:"):
-                return fetch_url(url, max_bytes,
-                                 auth_header="Bearer " + header[11:])
-            return fetch_url(url, max_bytes, cookie_header=header)
+                try:
+
+                    return fetch_url(url, max_bytes,
+
+                                     auth_header="Bearer " + header[11:])
+
+                except MirrorError as exc:
+
+                    if not (_is_conn_refused(exc) or _is_congestion(exc)):
+
+                        raise
+
+                    host = urllib.parse.urlparse(url).hostname or ""
+
+                    port = 443 if url.lower().startswith("https:") else 80
+
+                    if host and (auto_proxy_active() or activate_auto_proxy(
+
+                            host, port, progress=_AUTO_PROXY_PROGRESS.get())):
+
+                        return fetch_url(url, max_bytes)
+
+                    raise
+            try:
+                return fetch_url(url, max_bytes, cookie_header=header)
+            except MirrorError as exc:
+                # v4.5.3 ROOT-CAUSE FIX: a stored login cookie (e.g.
+                # from user.example.com, saved under the parent
+                # domain) used to disable auto-proxy for the whole
+                # site, so a blocked host IP never triggered the
+                # proxy pool. Now: direct refused -> activate auto
+                # proxy and retry WITHOUT credentials (public copy).
+                if not (_is_conn_refused(exc) or _is_congestion(exc)) \
+                        or get_manual_proxy() is not None \
+                        or _AUTO_PROXY_MODE == "off":
+                    raise
+                host = urllib.parse.urlparse(url).hostname or ""
+                port = 443 if url.lower().startswith("https:") else 80
+                if host and (auto_proxy_active() or activate_auto_proxy(
+                        host, port,
+                        progress=_AUTO_PROXY_PROGRESS.get())):
+                    return fetch_url(url, max_bytes)
+                raise
         return base(url, max_bytes)
 
     return fetch
@@ -4486,6 +4574,8 @@ def make_cookie_fetcher(cookies_by_domain: dict, base_fetch=None):
 def make_cookie_head_fetcher(cookies_by_domain: dict):
     """HEAD size estimator carrying the same login session as downloads."""
     def head(url: str):
+        if auto_proxy_active():
+            return head_content_length(url)  # public, no credentials
         header = cookie_header_for(url, cookies_by_domain)
         if header and header.startswith("__bearer__:"):
             return head_content_length(url, auth_header=header[len("__bearer__:"):])
@@ -7475,10 +7565,11 @@ class TelegramBot:
             cookies = load_cookies(self.cookie_store, user_id)
             fetcher = make_cookie_fetcher(cookies)
             head_fetcher = make_cookie_head_fetcher(cookies)
-            # Login session for this site -> NEVER auto free proxy.
-            allow_auto_proxy = not cookie_header_for(url, cookies)
-            if not allow_auto_proxy and auto_proxy_active():
-                clear_auto_proxy()
+            # v4.5.3: login session no longer disables auto-proxy.
+            # Credentialed requests bypass the free proxy; if the
+            # direct IP is blocked, the fetcher falls back to a
+            # PUBLIC fetch via auto proxy (credentials dropped).
+            allow_auto_proxy = True
 
             def auto_proxy_progress() -> None:
                 if progress_id:

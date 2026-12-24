@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.5.3
+- **Proxy-first on Connection refused**: when the origin refuses the host IP at copy start, the bot now goes **straight to the auto free-proxy search** — the progress message switches immediately to «🔎 دارم پروکسی سالم پیدا می‌کنم…» (wired through a context var so activation deep inside `fetch_url` also shows it) — instead of sitting in direct backoff («تلاش 5، حدود 30 ثانیه دیگه»). Direct retry with backoff only runs if **no working proxy was found**. Failed proxy searches are negative-cached for 120s per host so retry attempts don't each re-run a ~60s search; an already-active proxy rotates before any new search.
+- **Root cause**: a stored login cookie (saved under the parent domain, e.g. from `user.example.com`) blanket-disabled auto-proxy for the whole site, so a blocked IP never triggered the pool. Login sessions no longer disable it: credentialed requests still bypass free proxies, but on refusal the fetcher activates the pool and retries **publicly without credentials**; once the proxy is active, page/asset/HEAD fetches drop the login header instead of leaking it.
+- 237 tests.
+
 ## v4.5.2
 - **Auto free-proxy pool**: when the origin refuses/blocks the host IP (or `AUTO_PROXY=1` always; `AUTO_PROXY=0` off; default on-block only), the bot finds a working free proxy itself — user-supplied seed proxies first, then public SOCKS5/SOCKS4 lists (ProxyScrape + proxygenerator Stable), parallel-tested against the target host:443 with TLS verification (60s cap, fastest wins, 30min cache), progress «🔎 دارم پروکسی سالم پیدا می‌کنم…», and rotates to the next proxy on failure/refusal mid-copy. SOCKS4/SOCKS4a support added (`socks4://`, curl `socks4a`). **Login cookies/Authorization NEVER go through a free proxy** (credentialed requests bypass it; copies with a login session for the target disable auto-proxy). Manual `PROXY_URL` still wins; `/proxy` shows auto mode + current masked proxy.
 - 231 tests.

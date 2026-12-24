@@ -88,7 +88,9 @@ class TestInitialRetry(unittest.TestCase):
             return bot.FetchResult(url, "text/html", "utf-8",
                                    b"<html>ok</html>")
 
-        with patch.object(bot.time, "sleep", lambda s: None):
+        with patch.object(bot, "activate_auto_proxy",
+                          lambda *a, **k: None), \
+             patch.object(bot.time, "sleep", lambda s: None):
             result = bot._fetch_initial_with_retry(
                 flaky, "https://example.com/", self._config(),
                 connect_progress=lambda a, d: progress.append((a, d)))
@@ -120,7 +122,9 @@ class TestInitialRetry(unittest.TestCase):
         def fake_sleep(sec):
             clock[0] += sec
 
-        with patch.object(bot.time, "sleep", fake_sleep), \
+        with patch.object(bot, "activate_auto_proxy",
+                          lambda *a, **k: None), \
+             patch.object(bot.time, "sleep", fake_sleep), \
              patch.object(bot.time, "time", lambda: clock[0]):
             with self.assertRaises(bot.MirrorError):
                 bot._fetch_initial_with_retry(
@@ -140,7 +144,9 @@ class TestInitialRetry(unittest.TestCase):
             return bot.FetchResult(url, "text/html", "utf-8",
                                    b"<html>ok</html>")
 
-        with patch.object(bot.time, "sleep", lambda s: None):
+        with patch.object(bot, "activate_auto_proxy",
+                          lambda *a, **k: None), \
+             patch.object(bot.time, "sleep", lambda s: None):
             final, html, _ = bot._fetch_main_page(
                 flaky, "https://example.com/", self._config(), None)
         self.assertIn("ok", html)
