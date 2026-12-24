@@ -70,7 +70,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.7"
+VERSION = "4.4.8"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -532,6 +532,24 @@ _STALL_TIMEOUT = 10.0       # no bytes for this long -> abort attempt, retry
 _THROUGHPUT_WINDOW = 10.0   # slow-drip window
 _MIN_THROUGHPUT_BPS = 8192  # below this over a window -> abort attempt, retry
 _HEARTBEAT_SEC = 30.0       # progress/status heartbeat even with no completions
+# v4.4.8: a pooled connection whose previous response was not fully
+# consumed (or that the server half-closed) is in a bad state machine
+# state: http.client raises CannotSendRequest("Request-sent") /
+# ResponseNotReady / ImproperConnectionState on the NEXT request.
+# These are stale-connection signals, not site errors: discard the
+# pooled connection and retry on a fresh socket. Live bug: the very
+# first page fetch died with "اتصال به سایت نشد: Request-sent" because
+# the broken connection stayed in the pool and every retry reused it.
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected, ConnectionResetError,
+    BrokenPipeError, http.client.BadStatusLine,
+    http.client.CannotSendRequest, http.client.CannotSendHeader,
+    http.client.ResponseNotReady, http.client.ImproperConnectionState,
+)
+_STALE_CONN_MARKERS = (
+    "Request-sent", "CannotSendRequest", "CannotSendHeader",
+    "ResponseNotReady", "ImproperConnectionState",
+)
 
 
 def _conn_pool() -> dict:
@@ -589,7 +607,12 @@ def _pooled_request(url: str, method: str, headers: dict,
         target += ";" + parsed.params
     if parsed.query:
         target += "?" + parsed.query
-    for attempt in (0, 1):
+    # Up to 3 tries: a stale reused connection is discarded and the
+    # request retried on a fresh socket; even a fresh connection that
+    # somehow lands in a bad state is discarded and retried once more
+    # (GET/HEAD are idempotent). The broken connection NEVER stays in
+    # the pool, so upper-layer retries cannot reuse it.
+    for attempt in range(3):
         key, conn, reused = _get_conn(scheme, host, port, context, timeout)
         conn.timeout = timeout
         if conn.sock is not None:
@@ -597,11 +620,13 @@ def _pooled_request(url: str, method: str, headers: dict,
         try:
             conn.request(method, target, headers=headers)
             return key, conn.getresponse()
-        except (http.client.RemoteDisconnected, ConnectionResetError,
-                BrokenPipeError, http.client.BadStatusLine):
+        except _STALE_CONN_ERRORS:
             _drop_conn(key)
-            if not reused or attempt:
+            if attempt == 2:
                 raise
+        except Exception:
+            _drop_conn(key)
+            raise
     raise MirrorError("اتصال به سایت نشد.")  # pragma: no cover
 
 
@@ -903,7 +928,8 @@ def _is_congestion(exc: BaseException) -> bool:
         return True
     text = str(exc)
     return ("اتصال به سایت نشد" in text or "Connection reset" in text
-            or "RemoteDisconnected" in text or "BrokenPipe" in text)
+            or "RemoteDisconnected" in text or "BrokenPipe" in text
+            or any(m in text for m in _STALE_CONN_MARKERS))
 
 
 _PERMANENT_STATUS = {400, 404, 405, 410, 414, 451}
@@ -933,7 +959,8 @@ def _is_retryable_asset_error(exc: BaseException) -> bool:
     return any(k in text for k in (
         "اتصال به سایت نشد", "اتصال امن (SSL)", "دامنه پیدا نشد",
         "timed out", "Timeout", "Connection", "RemoteDisconnected",
-        "BrokenPipe", "curl هم نتوانست", "گیرکرده"))
+        "BrokenPipe", "curl هم نتوانست", "گیرکرده",
+        *_STALE_CONN_MARKERS))
 
 
 def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
@@ -951,7 +978,8 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
         except MirrorError as exc:
             last = exc
             status = _transient_status(exc)
-            conn_err = "اتصال به سایت نشد" in str(exc)
+            conn_err = ("اتصال به سایت نشد" in str(exc)
+                        or _is_congestion(exc))
             if status is None and not conn_err:
                 raise
             if attempt == 2:
@@ -4273,7 +4301,8 @@ def _login_request(method: str, url: str, data: bytes | None,
         except MirrorError:
             raise
         except (urllib.error.URLError, TimeoutError, socket.timeout,
-                ssl.SSLError) as exc:
+                ssl.SSLError, ConnectionError, http.client.HTTPException,
+                OSError) as exc:
             if _is_ssl_error(exc):
                 last_ssl_error = exc
                 continue

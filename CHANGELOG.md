@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.4.8
+- **Stale pooled-connection fix (`Request-sent`)**: a keep-alive connection left in a bad state made `http.client` raise `CannotSendRequest("Request-sent")` / `ResponseNotReady` / `ImproperConnectionState` on the next request; it was not classified as stale and the broken connection stayed in the pool, so every retry reused it and the copy died at start («اتصال به سایت نشد: Request-sent»). Those state errors now discard the pooled connection and retry on a fresh socket (all pooled paths: pages, assets, preflight HEAD), are classified as congestion/retryable everywhere, and any pooled-request error drops the connection so upper retries never reuse a broken one. Login path also wraps `http.client` state errors as retryable connection errors.
+- 199 tests.
+
 ## v4.4.7
 - **Tail rotation, NO give-up**: retryable asset errors (429/5xx, timeouts, resets, stalls, dead/slow hosts) rotate back into the queue and retry **unlimited** times until the file lands — there is no per-asset deadline dropping files. Only permanent HTTP errors (404/410 and friends) are dropped, and every one is listed in `_site-copy-info.txt`. Hung attempts abort fast (15s connect/headers, 10s no-bytes stall, slow-drip throughput abort; curl `--speed-limit/--speed-time`), in-worker fetch attempts 5 -> 3, and the scheduler never sits idle while retryable files remain (earliest delayed batch rotates in immediately). Fixes the live tail stall (4522 done, 719 left, size stuck 10+ min).
 - **Heartbeat + live status JSON**: progress updates at least every 30s with elapsed time even when no file completes, and the bot atomically writes `<preview_dir>/_status.json` (version, state, phase, source host only, pages/files done/remaining, bytes, failures, elapsed, `updated_at`, `last_progress_at`) on progress + heartbeat — monitor a copy by fetching `<preview_base_url>/_status.json`, no cPanel needed.
