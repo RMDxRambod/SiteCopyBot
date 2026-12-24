@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.4.7
+- **Tail rotation, NO give-up**: retryable asset errors (429/5xx, timeouts, resets, stalls, dead/slow hosts) rotate back into the queue and retry **unlimited** times until the file lands — there is no per-asset deadline dropping files. Only permanent HTTP errors (404/410 and friends) are dropped, and every one is listed in `_site-copy-info.txt`. Hung attempts abort fast (15s connect/headers, 10s no-bytes stall, slow-drip throughput abort; curl `--speed-limit/--speed-time`), in-worker fetch attempts 5 -> 3, and the scheduler never sits idle while retryable files remain (earliest delayed batch rotates in immediately). Fixes the live tail stall (4522 done, 719 left, size stuck 10+ min).
+- **Heartbeat + live status JSON**: progress updates at least every 30s with elapsed time even when no file completes, and the bot atomically writes `<preview_dir>/_status.json` (version, state, phase, source host only, pages/files done/remaining, bytes, failures, elapsed, `updated_at`, `last_progress_at`) on progress + heartbeat — monitor a copy by fetching `<preview_base_url>/_status.json`, no cPanel needed.
+- 192 tests.
+
 ## v4.4.6
 - **Adaptive speed (AIMD)**: asset concurrency is now per-host and adaptive instead of fixed 32 workers — starts at 12/host, halves on 429/503/connection-reset, and additively increases after a window of successes up to the `DOWNLOAD_WORKERS` cap (default 32). Subdomains adapt independently. Congested assets go to a delayed requeue heap (max 8, honoring `Retry-After`) instead of sleeping in a worker and blocking the pool; fetch backoff is shorter (0.25s doubling, cap 2s) and honors `Retry-After`. Page crawl workers default 16 -> 12. Progress messages now label the phase (📄 pages / 📦 files). Fixes the v4.4.5 crawl where 32 workers triggered rate-limiting and retry sleeps stalled the asset phase (604 done, 3491 left).
 - 184 tests.

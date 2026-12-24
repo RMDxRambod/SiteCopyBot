@@ -64,7 +64,7 @@ class TestRateLimitRetry(unittest.TestCase):
              patch.object(bot.time, "sleep", lambda s: None):
             with self.assertRaises(bot.MirrorError):
                 bot.fetch_url(srv.url("/x.png"), 0)
-        self.assertEqual(srv.counts["/x.png"], 5)
+        self.assertEqual(srv.counts["/x.png"], 3)
 
     def test_non_transient_404_not_retried(self):
         srv = RateLimitServer(fail_first=0)

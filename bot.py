@@ -70,7 +70,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.4.6"
+VERSION = "4.4.7"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -524,6 +524,14 @@ class FetchResult:
 # idempotent). SSRF validation still runs on the URL and every redirect.
 _CONN_LOCAL = threading.local()
 _CONN_POOL_MAX = 32
+# v4.4.7 tail rotation: a hung attempt aborts fast and the file rotates
+# back into the queue — there is NO per-asset give-up deadline; retryable
+# files are retried until they land or prove permanently gone (404/410).
+_CONNECT_TIMEOUT = 15.0     # connect + response headers, per attempt
+_STALL_TIMEOUT = 10.0       # no bytes for this long -> abort attempt, retry
+_THROUGHPUT_WINDOW = 10.0   # slow-drip window
+_MIN_THROUGHPUT_BPS = 8192  # below this over a window -> abort attempt, retry
+_HEARTBEAT_SEC = 30.0       # progress/status heartbeat even with no completions
 
 
 def _conn_pool() -> dict:
@@ -544,7 +552,9 @@ def _drop_conn(key) -> None:
 
 
 def _get_conn(scheme: str, host: str, port: int,
-              context: ssl.SSLContext | None, timeout: float = 20):
+              context: ssl.SSLContext | None, timeout: float | None = None):
+    if timeout is None:
+        timeout = _CONNECT_TIMEOUT
     key = (scheme, host, port, id(context) if context is not None else 0)
     pool = _conn_pool()
     conn = pool.get(key)
@@ -563,11 +573,13 @@ def _get_conn(scheme: str, host: str, port: int,
 
 
 def _pooled_request(url: str, method: str, headers: dict,
-                    context: ssl.SSLContext | None, timeout: float = 20):
+                    context: ssl.SSLContext | None, timeout: float | None = None):
     """One request on a pooled connection -> (key, response).
 
     Retries once with a fresh connection when a reused socket turns out
     stale (server closed it between requests)."""
+    if timeout is None:
+        timeout = _CONNECT_TIMEOUT
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     host = parsed.hostname or ""
@@ -635,7 +647,35 @@ def _fetch_with_context(url: str, max_bytes: int, context: ssl.SSLContext | None
             raise urllib.error.HTTPError(
                 current, status, response.reason, response.headers, None)
         try:
-            raw = response.read(max_bytes + 1) if max_bytes > 0 else response.read()
+            conn = _conn_pool().get(key)
+            if conn is not None and conn.sock is not None:
+                conn.sock.settimeout(_STALL_TIMEOUT)
+            chunks = []
+            total = 0
+            win_start = time.time()
+            win_bytes = 0
+            read1 = getattr(response, "read1", None)
+            while True:
+                want = 65536
+                if max_bytes > 0:
+                    want = min(want, max_bytes + 1 - total)
+                    if want <= 0:
+                        break
+                chunk = read1(want) if read1 else response.read(want)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                win_bytes += len(chunk)
+                now = time.time()
+                if now - win_start >= _THROUGHPUT_WINDOW:
+                    if win_bytes / max(0.001, now - win_start) < _MIN_THROUGHPUT_BPS:
+                        raise MirrorError(
+                            "اتصال به سایت نشد: دانلود خیلی کند/گیرکرده بود؛ "
+                            "تلاش دوباره می‌شود.")
+                    win_start = now
+                    win_bytes = 0
+            raw = b"".join(chunks)
         except Exception:
             _drop_conn(key)
             raise
@@ -738,7 +778,8 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 curl, "-sS",
                 "--proto", "=http,https",
                 "--compressed",
-                "--max-time", "20",
+                "--connect-timeout", "10",
+                "--speed-limit", "1024", "--speed-time", "10",
                 "-A", USER_AGENT,
                 "-H", "Accept: text/html,application/xhtml+xml,text/css,*/*;q=0.8",
                 "-D", str(header_path),
@@ -763,7 +804,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 except OSError:
                     pass
                 args[1:1] = ["-K", str(cfg)]
-            proc = run(args, capture_output=True, timeout=30)
+            proc = run(args, capture_output=True, timeout=3600)
             if proc.returncode != 0:
                 detail = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
                 raise MirrorError(f"curl هم نتوانست وصل شود: {detail}")
@@ -865,16 +906,46 @@ def _is_congestion(exc: BaseException) -> bool:
             or "RemoteDisconnected" in text or "BrokenPipe" in text)
 
 
+_PERMANENT_STATUS = {400, 404, 405, 410, 414, 451}
+
+
+def _http_status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status
+    m = re.search(r"پاسخ (\d{3}) داد", str(exc))
+    return int(m.group(1)) if m else None
+
+
+def _is_retryable_asset_error(exc: BaseException) -> bool:
+    """Retry forever (rotate) unless definitively permanent.
+
+    Congestion (429/5xx), timeouts, resets, stalls and dead/slow hosts
+    are retryable: the user wants EVERYTHING, so no give-up cap. Only
+    permanent HTTP errors (404/410 and friends — the file does not
+    exist) and non-network errors (oversize, SSRF, bad URL) drop."""
+    status = _http_status(exc)
+    if status is not None:
+        return status not in _PERMANENT_STATUS
+    if _is_congestion(exc):
+        return True
+    text = str(exc)
+    return any(k in text for k in (
+        "اتصال به سایت نشد", "اتصال امن (SSL)", "دامنه پیدا نشد",
+        "timed out", "Timeout", "Connection", "RemoteDisconnected",
+        "BrokenPipe", "curl هم نتوانست", "گیرکرده"))
+
+
 def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
               auth_header: str = "") -> FetchResult:
     """fetch with short retry/backoff on rate-limit (429), transient 5xx
-    and connection resets. v4.4.6: backoff is short (0.25s doubling,
-    capped 2s) and honors Retry-After; the asset scheduler's adaptive
-    per-host concurrency + delayed requeue do the heavy lifting, so a
-    worker never sleeps long holding a download slot."""
+    and connection resets. v4.4.7: only 3 in-worker attempts with fast
+    stall abort; the asset scheduler then rotates the file back into
+    the queue and retries it until it lands (no give-up cap), so a
+    hung file never holds a download slot hostage."""
     import random
     last: BaseException | None = None
-    for attempt in range(5):
+    for attempt in range(3):
         try:
             return _fetch_url_once(url, max_bytes, cookie_header, auth_header)
         except MirrorError as exc:
@@ -883,7 +954,7 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
             conn_err = "اتصال به سایت نشد" in str(exc)
             if status is None and not conn_err:
                 raise
-            if attempt == 4:
+            if attempt == 2:
                 raise
             delay = min(2.0, 0.25 * (2 ** attempt)) + random.uniform(0, 0.2)
             retry_after = getattr(exc, "retry_after", None)
@@ -1829,6 +1900,11 @@ class AdaptiveLimiter:
                     st["limit"] = min(float(self.cap), st["limit"] + 1)
                     st["streak"] = 0
 
+    def force_acquire(self, host: str) -> None:
+        """Deadlock safety: scheduler idle but queue non-empty."""
+        with self._lock:
+            self._state(host)["in_flight"] += 1
+
     def limit_for(self, host: str) -> float:
         with self._lock:
             return self._state(host)["limit"]
@@ -1836,6 +1912,65 @@ class AdaptiveLimiter:
     def in_flight(self, host: str) -> int:
         with self._lock:
             return self._state(host)["in_flight"]
+
+
+class CopyStatus:
+    """Live copy status JSON at <preview_dir>/_status.json (v4.4.7).
+
+    Written atomically (tmp + os.replace) on progress and on the 30s
+    heartbeat so progress can be monitored by fetching
+    <preview_base_url>/_status.json — no cPanel needed. Contains only
+    the source HOST (never full URLs, paths, cookies or secrets).
+    updated_at moves every heartbeat; last_progress_at only moves when
+    counts change, so a stall is visible from outside."""
+
+    def __init__(self, config: Config, source_host: str = ""):
+        self.path = Path(config.preview_dir) / "_status.json"
+        self.source_host = source_host
+        self._lock = threading.Lock()
+        self._started_wall = time.time()
+        self._started_mono = time.monotonic()
+        self._last_write = 0.0
+        self._last_counts = None
+        self._last_progress_at = self._started_wall
+        self.data = {
+            "version": VERSION, "state": "running", "phase": "starting",
+            "source_host": source_host,
+            "pages_done": 0, "pages_remaining": 0,
+            "files_done": 0, "files_remaining": 0,
+            "bytes": 0, "failures": 0,
+        }
+
+    def update(self, phase: str | None = None, force: bool = False,
+               **fields) -> None:
+        now = time.time()
+        with self._lock:
+            if phase:
+                self.data["phase"] = phase
+            self.data.update(fields)
+            counts = (self.data["pages_done"], self.data["pages_remaining"],
+                      self.data["files_done"], self.data["files_remaining"])
+            if counts != self._last_counts:
+                self._last_counts = counts
+                self._last_progress_at = now
+            if not force and now - self._last_write < 1.0:
+                return
+            self._last_write = now
+            payload = dict(self.data)
+            payload.update({
+                "elapsed_sec": round(time.monotonic() - self._started_mono, 1),
+                "started_at": self._started_wall,
+                "updated_at": now,
+                "last_progress_at": self._last_progress_at,
+            })
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False),
+                               encoding="utf-8")
+                os.replace(tmp, self.path)
+            except Exception:
+                pass  # monitoring must never break a copy
 
 
 class AssetDownloader:
@@ -1853,7 +1988,7 @@ class AssetDownloader:
     """
 
     def __init__(self, dest_dir: Path, config: Config, main_host: str, fetcher, progress=None,
-                 options=None):
+                 options=None, status: CopyStatus | None = None):
         self.options = options or CopyOptions()
         self.dest_dir = dest_dir
         self.config = config
@@ -1887,6 +2022,9 @@ class AssetDownloader:
         self.limiter = AdaptiveLimiter(cap=workers_cap, start=12)
         self._delayed: list = []      # heap of (ready_time, seq, url)
         self._delay_seq = 0
+        self.status = status
+        self._in_flight = 0
+        self._last_heartbeat = time.time()
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -1903,7 +2041,7 @@ class AssetDownloader:
                 self.queued.add(url)
 
     def _report_progress(self, force: bool = False) -> None:
-        if not self.progress:
+        if not self.progress and self.status is None:
             return
         now = time.time()
         with self._progress_lock:
@@ -1912,7 +2050,15 @@ class AssetDownloader:
             self._last_progress = now
             with self._lock:
                 done = len(self.mapping) + self.reserved_files
-                remaining = len(self.queue) + len(self._delayed)
+                remaining = (len(self.queue) + len(self._delayed)
+                             + self._in_flight)
+                failures = len(self.failures)
+                total_bytes = self.base_bytes + self.total_bytes
+            if self.status is not None:
+                self.status.update(phase="files", files_done=done,
+                                   files_remaining=remaining,
+                                   bytes=total_bytes, failures=failures,
+                                   force=force)
             try:
                 self.progress(done, remaining)
             except Exception:
@@ -1950,30 +2096,28 @@ class AssetDownloader:
         try:
             result = self.fetch(url, config.max_file_bytes)
         except Exception as exc:  # one broken asset must not kill the copy
-            # v4.4.6: congested assets go to a delayed requeue heap
-            # (max 8) instead of sleeping in the worker; the limiter
-            # halves this host's concurrency meanwhile.
-            if _is_congestion(exc):
+            # v4.4.7 (user override: EVERYTHING, no give-up): retryable
+            # errors rotate back into the delayed queue UNLIMITED times
+            # until the file lands; only permanent HTTP errors
+            # (404/410...) are dropped and recorded. The adaptive
+            # limiter halves this host's concurrency on congestion.
+            if _is_retryable_asset_error(exc):
                 import random
                 with self._lock:
                     tries = self._rate_retries.get(url, 0)
-                    if tries < 8:
-                        self._rate_retries[url] = tries + 1
-                        self.seen.discard(url)
-                        retry_after = getattr(exc, "retry_after", None)
-                        delay = (min(_RETRY_AFTER_CAP, retry_after)
-                                 if retry_after else
-                                 min(4.0, 0.2 * (2 ** tries))
-                                 + random.uniform(0, 0.2))
-                        self._delay_seq += 1
-                        heapq.heappush(self._delayed,
-                                       (time.time() + delay,
-                                        self._delay_seq, url))
-                        self.queued.add(url)
-                        return "congested"
-                with self._lock:
-                    self.failures.append(f"{url} — {exc}")
-                return "congested"
+                    self._rate_retries[url] = tries + 1
+                    self.seen.discard(url)
+                    retry_after = getattr(exc, "retry_after", None)
+                    delay = (min(_RETRY_AFTER_CAP, retry_after)
+                             if retry_after else
+                             min(4.0, 0.2 * (2 ** min(tries, 5)))
+                             + random.uniform(0, 0.2))
+                    self._delay_seq += 1
+                    heapq.heappush(self._delayed,
+                                   (time.time() + delay,
+                                    self._delay_seq, url))
+                    self.queued.add(url)
+                return "congested" if _is_congestion(exc) else "failure"
             with self._lock:
                 self.failures.append(f"{url} — {exc}")
             return "failure"
@@ -2067,6 +2211,8 @@ class AssetDownloader:
             with self._lock:
                 self.failures.append(f"دانلود موازی: {exc}")
         finally:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
             self.limiter.release(host, outcome)
         return outcome
 
@@ -2078,8 +2224,13 @@ class AssetDownloader:
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="sitecopy-dl") as pool:
             pending = set()
+            self._last_heartbeat = time.time()
+            self._report_progress(force=True)
             while True:
                 now = time.time()
+                if now - self._last_heartbeat >= _HEARTBEAT_SEC:
+                    self._last_heartbeat = now
+                    self._report_progress(force=True)
                 with self._lock:
                     # Move due delayed requeues back to the main queue.
                     while self._delayed and self._delayed[0][0] <= now:
@@ -2104,6 +2255,7 @@ class AssetDownloader:
                                 continue
                             self.queued.discard(url)
                             self.seen.add(url)
+                            self._in_flight += 1
                             pending.add(pool.submit(self._run_one, url, host))
                         self.queue = still_queued
                     queue_left = len(self.queue)
@@ -2112,8 +2264,32 @@ class AssetDownloader:
                                   if self._delayed else None)
                     slots_full = self._file_slots_full()
                 if not pending:
-                    if delayed_left and not self.disk_stopped and not slots_full:
-                        time.sleep(max(0.01, min(0.25, next_delay or 0.05)))
+                    if (delayed_left or queue_left) and not self.disk_stopped \
+                            and not slots_full:
+                        # Never sit idle while retryable files remain:
+                        # pull the earliest delayed batch in now
+                        # (rotation), ignoring its backoff — nothing
+                        # else is running, so waiting helps nobody.
+                        with self._lock:
+                            pulled = 0
+                            while self._delayed and pulled < workers:
+                                _, _, due_url = heapq.heappop(self._delayed)
+                                self.queue.append(due_url)
+                                pulled += 1
+                            if not pulled and self.queue:
+                                # Limiter-blocked with nothing in flight
+                                # would deadlock; force one through.
+                                url = self.queue.popleft()
+                                if url not in self.seen:
+                                    host = (urllib.parse.urlparse(url).hostname
+                                            or "").lower()
+                                    self.limiter.force_acquire(host)
+                                    self.queued.discard(url)
+                                    self.seen.add(url)
+                                    self._in_flight += 1
+                                    pending.add(pool.submit(
+                                        self._run_one, url, host))
+                        time.sleep(0.1)  # rotation floor, not a backoff wait
                         continue
                     break
                 timeout = 0.25
@@ -2229,7 +2405,7 @@ def _write_info_file(dest_dir: Path, final_url: str, file_count: int,
         "Server-side code and databases are never exposed by a public URL.",
     ]
     if failures:
-        info_lines += ["", "Not downloaded:"] + [f"- {f}" for f in failures[:50]]
+        info_lines += ["", "Not downloaded:"] + [f"- {f}" for f in failures]
     (dest_dir / "_site-copy-info.txt").write_text("\n".join(info_lines), encoding="utf-8")
 
 
@@ -2255,7 +2431,10 @@ def mirror_site(
     if options.strip_junk:
         html_text, junk_removed = strip_junk_html(html_text)
 
-    downloader = AssetDownloader(dest_dir, config, main_host, fetch, progress, options)
+    status = CopyStatus(config, main_host)
+    status.update(phase="pages", pages_done=1, pages_remaining=0, force=True)
+    downloader = AssetDownloader(dest_dir, config, main_host, fetch, progress,
+                                 options, status=status)
     downloader.used_paths["index.html"] = final_url
     downloader.base_bytes = main_bytes
     downloader.reserved_files = 1
@@ -2294,6 +2473,9 @@ def mirror_site(
         dest_dir, final_url, file_count, total_bytes, failures,
         "Note: this is the public front-end of one page (HTML/CSS/JS/assets).",
     )
+    status.update(phase="done", state="done", files_done=file_count,
+                  files_remaining=0, bytes=total_bytes,
+                  failures=len(failures), force=True)
     return MirrorResult(
         final_url=final_url,
         file_count=file_count,
@@ -2406,7 +2588,10 @@ def mirror_site_multi(
     if options.strip_junk:
         start_html, removed = strip_junk_html(start_html)
         junk_removed[0] += removed
-    downloader = AssetDownloader(dest_dir, config, main_host, fetch, progress, options)
+    status = CopyStatus(config, main_host)
+    status.update(phase="pages", force=True)
+    downloader = AssetDownloader(dest_dir, config, main_host, fetch, progress,
+                                 options, status=status)
     pages: dict[str, str] = {}                 # normalized url -> local path
     # Page HTML is spooled to disk so a 1000-page copy does not hold every
     # page in RAM; only (url, local path, spool file) is kept in memory.
@@ -2425,20 +2610,23 @@ def mirror_site_multi(
     last_progress_at = [time.time()]
 
     def maybe_page_progress(force: bool = False) -> None:
-        if not page_progress:
-            return
         done = len(page_html)
         if force or done % 25 == 0 or time.time() - last_progress_at[0] >= 30:
             last_progress_at[0] = time.time()
-            try:
-                page_progress({
-                    "pages": done,
-                    "hosts": len(host_pages),
-                    "bytes": page_bytes + downloader.total_bytes,
-                    "queued": len(page_queue),
-                })
-            except Exception:
-                pass
+            status.update(phase="pages", pages_done=done,
+                          pages_remaining=len(page_queue),
+                          bytes=page_bytes + downloader.total_bytes,
+                          force=force)
+            if page_progress:
+                try:
+                    page_progress({
+                        "pages": done,
+                        "hosts": len(host_pages),
+                        "bytes": page_bytes + downloader.total_bytes,
+                        "queued": len(page_queue),
+                    })
+                except Exception:
+                    pass
 
     def add_page(url: str, html_text: str, byte_count: int, force_index: bool = False,
                  assets=None, download_links=None) -> None:
@@ -2694,6 +2882,10 @@ def mirror_site_multi(
     (dest_dir / "_seo-report.txt").write_text(format_seo_report(seo), encoding="utf-8")
     host_lines = [f"Host {host}: {count} pages"
                   for host, count in sorted(host_pages.items())]
+    status.update(phase="done", state="done", pages_done=page_count,
+                  pages_remaining=0, files_done=file_count,
+                  files_remaining=0, bytes=total_bytes,
+                  failures=len(failures), force=True)
     _write_info_file(
         dest_dir, final_url, file_count, total_bytes, failures,
         "Note: this is the public front-end of the copied pages (HTML/CSS/JS/assets).",
@@ -6444,6 +6636,11 @@ class TelegramBot:
                 preflight_sent[0] = True
                 self.send_message(chat_id, format_preflight_fa(report))
             last_edit = [0.0]
+            job_started = time.time()
+
+            def _elapsed() -> str:
+                sec = int(time.time() - job_started)
+                return f"{sec // 60}:{sec % 60:02d}"
 
             def progress(done: int, remaining: int) -> None:
                 now = time.time()
@@ -6451,7 +6648,7 @@ class TelegramBot:
                     last_edit[0] = now
                     self.edit_message(
                         chat_id, progress_id,
-                        f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، {remaining} مورد مونده. ⏳\n{url}",
+                        f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، {remaining} مورد مونده. ⏳ ({_elapsed()})\n{url}",
                     )
 
             def page_progress(info: dict) -> None:
