@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.5.9
+- **Preview runtime fidelity**: sheltertm preview sections (menu overlay, hero particles, game list) stayed blank/broken because runtime JS fetched root-relative API URLs (`/wp-json/...`, `admin-ajax.php`) that 404 under the preview sub-path, and dynamically-set media srcs were never rerouted. Now API endpoints found in HTML/JS/JSON/data-* are downloaded as local copies, JS API strings are rewritten, static ES imports get literal relative specifiers, embedded media inside Elementor-style `data-settings` JSON is rewritten, and every page gets a runtime shim: fetch/XHR reroute same-origin requests to local copies and replay downloaded API JSON, non-replayable API POSTs stub to empty JSON instead of hanging, WebSocket stubs gracefully, and a MutationObserver rewrites dynamically-set src/poster/data-video attributes. The shim never contacts the original site.
+- **Junk stripper safety**: only known tracker/chat hosts are removed (a site's own `/js/analytics.js`/`chat-widget.js` survives), inline site config (`ajaxurl`, Elementor, GSAP) is never deleted, and large sections whose class merely mentions chat are kept.
+- 295 tests.
+
 ## v4.5.8
 - **Preview media/animation completeness**: live sheltertm copy (5051 files) still missed films/animations in preview. Causes: cleanup deleted runtime-loaded media/code/data with no textual reference; Elementor-style JSON in `data-settings` and custom-element `src` (lottie-player) were never collected; JS template/concatenated absolute media refs were skipped; `.ogg/.mov/.m4v/.lottie/.riv/.glb/.vtt/.m3u8/.mpd` were unknown extensions; Lottie/JSON/HLS files were not scanned for their own media. All fixed; CSS `image-set()` quoted refs collected too.
 - 290 tests.

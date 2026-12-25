@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.8"
+VERSION = "4.5.9"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2152,6 +2152,10 @@ def collect_html_assets(html_text: str, base_url: str) -> list[str]:
     # Asset strings inside inline scripts (video playlists, sound handlers).
     for block in _INLINE_SCRIPT_RE.finditer(html_text):
         found.extend(scan_js_assets(block.group(2), base_url))
+        found.extend(scan_api_endpoints(block.group(2), base_url))
+    # API endpoints hiding in data-* / JSON config blocks: runtime JS
+    # fetches these for menus, game lists, prices... (v4.5.9).
+    found.extend(scan_api_endpoints(html_text, base_url))
     # Linked downloadable/media files.
     found.extend(collect_download_links(html_text, base_url))
     # Keep order, drop duplicates.
@@ -2185,10 +2189,12 @@ def rewrite_css(css_text: str, base_url: str, mapping: dict[str, str], from_dir:
     return css_text
 
 
+_API_PATH_MARKERS = ("/wp-json/", "admin-ajax.php", "/api/", "/graphql")
 _JS_BASE_EXPR = '(typeof window!=="undefined"&&window.__SITECOPY_BASE__||"./")'
 
 
-def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str]) -> str:
+def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str],
+                    local_dir: str = "") -> str:
     """Point asset string literals in JS at the copied local files.
 
     JS resolves relative URLs against the PAGE, not the script file, and a
@@ -2203,13 +2209,14 @@ def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str]) -> str:
     def repl(match: re.Match) -> str:
         ref = match.group(1).strip()
         path_part = ref.split("?", 1)[0].split("#", 1)[0]
-        if posixpath.splitext(path_part)[1].lower() not in _JS_ASSET_EXTS:
+        is_asset = posixpath.splitext(path_part)[1].lower() in _JS_ASSET_EXTS
+        is_api = any(marker in ref.lower() for marker in _API_PATH_MARKERS)
+        if not is_asset and not is_api:
             return match.group(0)
         if "${" in ref or "*" in ref or "<" in ref or "\\" in ref:
             return match.group(0)
         before = js_text[max(0, match.start() - 16):match.start()].rstrip()
-        if before.endswith(("from", "import", "require(")):
-            return match.group(0)
+        is_static_import = before.endswith(("from", "import"))
         after = js_text[match.end():match.end() + 8].lstrip()
         if after.startswith(":") and before.endswith(("{", ",")):
             return match.group(0)  # object key, not a URL value
@@ -2222,10 +2229,87 @@ def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str]) -> str:
         for cand in candidates:
             target = mapping.get(cand)
             if target:
+                if is_static_import:
+                    # Static imports need a literal relative specifier;
+                    # __SITECOPY_BASE__ expressions are syntax errors there.
+                    rel = (posixpath.relpath(target, local_dir)
+                           if local_dir else target)
+                    if not rel.startswith("."):
+                        rel = "./" + rel
+                    return json.dumps(rel)
                 return f'({_JS_BASE_EXPR}+{json.dumps(target)})'
         return match.group(0)
 
     return _JS_STRING_RE.sub(repl, js_text)
+
+
+# Runtime fidelity shim (v4.5.9): preview pages live under a sub-path, so
+# root-relative fetch/XHR/dynamic-src URLs 404 and API-driven sections
+# (menus, game lists, hero animations) stay blank. This shim, injected
+# first in <head>, reroutes same-origin runtime requests to the local
+# copies, replays downloaded API JSON, stubs non-replayable API POSTs
+# with empty JSON instead of hanging, and rewrites dynamically-set
+# media attributes. It never contacts the original site.
+_RUNTIME_SHIM_JS = r"""
+(function(){if(window.__SITECOPY_RUNTIME__)return;window.__SITECOPY_RUNTIME__=1;
+var B=window.__SITECOPY_BASE__||"./",O=window.__SITECOPY_ORIGIN__||"",API=window.__SITECOPY_API__||{};
+function isApi(u){return /wp-json\/|admin-ajax\.php|\/api\/|\/graphql/.test(u);}
+function local(u){try{
+ if(typeof u!=="string")return u;
+ if(API[u])return B+API[u];
+ var abs=u;
+ if(u.indexOf("//")===0)abs=location.protocol+u;
+ if(O&&abs.indexOf(O)===0){var p=abs.slice(O.length)||"/";
+   if(API[O+p])return B+API[O+p];
+   return B+p.replace(/^\//,"").split("#")[0].replace(/\?[^?]*$/,"");}
+ if(u.charAt(0)==="/"&&u.charAt(1)!=="/"){
+   if(API[O+u])return B+API[O+u];
+   return B+u.replace(/^\//,"").split("#")[0].replace(/\?[^?]*$/,"");}
+ return u;}catch(e){return u;}}
+function stub(){return new Response("{}",{status:200,headers:{"Content-Type":"application/json"}});}
+if(window.fetch){var of=window.fetch;
+ window.fetch=function(input,init){try{
+  var url=typeof input==="string"?input:(input&&input.url)||"";
+  var method=((init&&init.method)||(input&&input.method)||"GET").toUpperCase();
+  var mapped=local(url);
+  if(isApi(url)&&method!=="GET"&&mapped===url)return Promise.resolve(stub());
+  var arg=(typeof input==="string"||mapped===url)?mapped:new Request(mapped,input);
+  return of.call(this,arg,init).then(function(r){
+    if(isApi(url)&&!r.ok)return stub();return r;})
+   .catch(function(e){if(isApi(url))return stub();throw e;});
+ }catch(e){return of.apply(this,arguments);}};}
+if(window.XMLHttpRequest){var oo=XMLHttpRequest.prototype.open;
+ XMLHttpRequest.prototype.open=function(method,url){try{
+  var mapped=local(String(url));
+  if(isApi(String(url))&&String(method).toUpperCase()!=="GET"&&mapped===String(url))
+    mapped="data:application/json;base64,e30=";
+  return oo.call(this,method,mapped);}catch(e){
+  return oo.apply(this,arguments);}};}
+if(window.WebSocket){var OW=window.WebSocket;
+ window.WebSocket=function(url,protocols){try{
+  var u=String(url);
+  if(u.indexOf(location.host)===-1&&O&&u.indexOf(O.replace(/^https?/,""))===-1
+     &&!/^wss?:\/\//.test(u))return new OW(url,protocols);
+  var self={readyState:3,send:function(){},close:function(){},
+   addEventListener:function(){},removeEventListener:function(){}};
+  setTimeout(function(){if(self.onclose)self.onclose({});},0);
+  return self;}catch(e){return new OW(url,protocols);}};
+ window.WebSocket.CONNECTING=0;window.WebSocket.OPEN=1;
+ window.WebSocket.CLOSING=2;window.WebSocket.CLOSED=3;}
+function fixEl(el){try{if(!el||!el.getAttribute)return;
+ ["src","poster","data-src","data-video","data-audio","data-bg"].forEach(function(a){
+  var v=el.getAttribute(a);if(!v)return;var m=local(v);
+  if(m!==v)el.setAttribute(a,m);});}catch(e){}}
+try{var mo=new MutationObserver(function(muts){muts.forEach(function(mu){
+ if(mu.type==="attributes")fixEl(mu.target);
+ if(mu.addedNodes)mu.addedNodes.forEach(function(n){
+  fixEl(n);if(n.querySelectorAll)n.querySelectorAll("[src],[poster],[data-src],[data-video]").forEach(fixEl);});
+ });});
+ mo.observe(document.documentElement,{subtree:true,childList:true,attributes:true,
+  attributeFilter:["src","poster","data-src","data-video","data-audio","data-bg"]});
+}catch(e){}
+})();
+"""
 
 
 def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
@@ -2279,22 +2363,42 @@ def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
 
         def replace_data(attr: re.Match) -> str:
             ref = next(g for g in attr.groups()[1:] if g is not None)
-            if not ref or not _looks_like_asset_ref(attr.group(1), ref):
+            if not ref:
                 return attr.group(0)
-            resolved = _resolve_ref(ref, base_url)
-            target = _relative_target(mapping, resolved, from_dir) if resolved else None
-            return f'{attr.group(1)}="{target}"' if target else attr.group(0)
+            if _looks_like_asset_ref(attr.group(1), ref):
+                resolved = _resolve_ref(ref, base_url)
+                target = _relative_target(mapping, resolved, from_dir) if resolved else None
+                if target:
+                    return f'{attr.group(1)}="{target}"'
+            # Embedded URLs inside JSON-ish values (Elementor data-settings
+            # background video, data-config API endpoints) (v4.5.9).
+            def _embedded(m: re.Match) -> str:
+                resolved = _resolve_ref(html_lib.unescape(m.group(0)), base_url)
+                target = (_relative_target(mapping, resolved, from_dir)
+                          if resolved else None)
+                return target if target else m.group(0)
+            new_ref = _EMBEDDED_MEDIA_RE.sub(_embedded, ref)
+            if new_ref != ref:
+                quote = '"' if '"' not in new_ref else "'"
+                return f"{attr.group(1)}={quote}{new_ref}{quote}"
+            return attr.group(0)
 
         return _DATA_ATTR_RE.sub(replace_data, tag_text)
 
     html_text = _ANY_TAG_RE.sub(replace_data_tag, html_text)
     html_text = _INLINE_SCRIPT_RE.sub(
-        lambda m: m.group(1) + rewrite_js_text(m.group(2), base_url, mapping) + m.group(3),
+        lambda m: m.group(1) + rewrite_js_text(m.group(2), base_url, mapping, local_dir=from_dir) + m.group(3),
         html_text,
     )
     depth = from_dir.count("/") + 1 if from_dir else 0
     base_prefix = "../" * depth if depth else "./"
-    shim = f'<script>window.__SITECOPY_BASE__={json.dumps(base_prefix)};</script>'
+    _origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base_url))
+    _api_map = {url: target for url, target in list(mapping.items())[:2000]
+                if any(marker in url.lower() for marker in _API_PATH_MARKERS)}
+    shim = ("<script>window.__SITECOPY_BASE__=" + json.dumps(base_prefix)
+            + ";window.__SITECOPY_ORIGIN__=" + json.dumps(_origin)
+            + ";window.__SITECOPY_API__=" + json.dumps(_api_map)
+            + ";" + _RUNTIME_SHIM_JS + "</script>")
     if shim not in html_text:
         head = re.search(r"<head\b[^>]*>", html_text, re.IGNORECASE)
         if head:
@@ -2405,6 +2509,41 @@ def scan_js_assets(js_text: str, js_url: str, limit: int = 500) -> list[str]:
         resolved = _resolve_ref(ref, js_url)
         if resolved and resolved not in found and len(found) < limit:
             found.append(resolved)
+    return found
+
+
+_API_STRING_RE = re.compile(r"""["'`]([^"'`\s<>]{4,400})["'`]""")
+
+
+def scan_api_endpoints(text: str, base_url: str, limit: int = 200) -> list[str]:
+    """Find runtime API endpoint URLs (wp-json, admin-ajax, /api/...).
+
+    Menus/game lists/prices are often fetched at runtime; without a local
+    copy those sections stay blank in the preview (v4.5.9). GET copies are
+    downloaded like assets and the runtime shim replays them."""
+    found: list[str] = []
+    text = html_lib.unescape(text or "")
+    # Embedded in JSON-ish attribute values: "...:/wp-json/..." (v4.5.9)
+    for ref in re.findall(r"(?:https?://|//|/)[^\s\"'<>\\]+", text):
+        if any(marker in ref.lower() for marker in _API_PATH_MARKERS):
+            resolved = _resolve_ref(ref.rstrip(".,;)"), base_url)
+            if resolved and resolved not in found:
+                found.append(resolved)
+    for match in _API_STRING_RE.finditer(text):
+        ref = match.group(1).strip()
+        low = ref.lower()
+        if not any(marker in low for marker in _API_PATH_MARKERS):
+            continue
+        if "${" in ref or "*" in ref or "\\" in ref:
+            continue
+        if not (low.startswith(("http://", "https://", "//", "/", "./", "../"))
+                or "/" in ref):
+            continue
+        resolved = _resolve_ref(ref, base_url)
+        if resolved and resolved not in found:
+            found.append(resolved)
+            if len(found) >= limit:
+                break
     return found
 
 
@@ -3340,13 +3479,15 @@ class AssetDownloader:
             discovered = collect_css_assets(text, result.final_url)
             payload = text.encode("utf-8")
         elif is_js:
-            discovered = scan_js_assets(text, result.final_url)
+            discovered = (scan_js_assets(text, result.final_url)
+                          + scan_api_endpoints(text, result.final_url))
             payload = result.data
         elif is_manifest:
             # Lottie/animation JSON references images by bare name;
             # generic JSON may carry media URLs (v4.5.8).
             discovered = (collect_manifest_icons(text, result.final_url)
-                          + scan_js_assets(text, result.final_url))
+                          + scan_js_assets(text, result.final_url)
+                          + scan_api_endpoints(text, result.final_url))
             payload = result.data
         else:
             payload = result.data
@@ -3622,7 +3763,8 @@ class AssetDownloader:
         # v4.4.3: parallel rewrite (mapping is read-only here).
         def one(item):
             js_url, local, js_text = item
-            rewritten = rewrite_js_text(js_text, js_url, self.mapping)
+            rewritten = rewrite_js_text(js_text, js_url, self.mapping,
+                                        local_dir=posixpath.dirname(local))
             if rewritten != js_text:
                 (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
         self._finalize_files(self.js_files, one, progress, offset, total)
@@ -5277,48 +5419,81 @@ _JUNK_MARKERS = (
 )
 
 
+_TRACKER_HOSTS = (
+    "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+    "connect.facebook.net", "hotjar.com", "clarity.ms", "crisp.chat",
+    "intercom.io", "tawk.to", "drift.com", "zdassets.com", "zendesk.com",
+    "smartsupp.com", "jivochat.com", "raychat.io", "goftino.com",
+    "adsbygoogle", "googlesyndication.com",
+)
+_TRACKER_INITS = ("gtag(", "fbq(", "hj(", "clarity(", "dataLayer.push",
+                  "googletagmanager", "hotjar", "crisp", "tawk", "goftino")
+# Inline config the site itself needs; deleting it breaks every
+# animation/menu that reads it (v4.5.9).
+_SITE_CONFIG_MARKERS = ("ajaxurl", "wp.", "elementor", "nonce", "__",
+                        "gsap", "scrolltrigger")
+
+
 def strip_junk_html(html_text: str) -> tuple[str, int]:
-    """Remove chat widgets, ads and trackers. Returns (html, removed_count)."""
+    """Remove chat widgets, ads and trackers. Returns (html, removed_count).
+
+    Conservative (v4.5.9): only known tracker/chat HOSTS for external
+    scripts/iframes (a site's own /js/analytics.js or chat-widget.js is
+    site code), only small tracker-init inline scripts with no site
+    config, and only small chat containers — never a whole section."""
     removed = [0]
 
-    def is_junk(text: str) -> bool:
-        low = text.lower()
-        return any(marker in low for marker in _JUNK_MARKERS)
-
-    def sub(pattern, text, flags=re.IGNORECASE | re.DOTALL):
-        def repl(match):
-            if is_junk(match.group(0)):
-                removed[0] += 1
-                return "<!-- junk removed by SiteCopyBot -->"
-            return match.group(0)
-        return re.sub(pattern, repl, text, flags=flags)
+    def is_tracker_host(url: str) -> bool:
+        low = (url or "").lower()
+        return any(host in low for host in _TRACKER_HOSTS)
 
     def script_repl(match):
         tag = match.group(0)
         src = re.search(r"\bsrc\s*=\s*[\"']([^\"']*)", tag, re.IGNORECASE)
         if src:
-            # External script: junk only when its URL is a tracker/chat host.
-            if is_junk(src.group(1)):
+            if is_tracker_host(src.group(1)):
                 removed[0] += 1
                 return "<!-- junk removed by SiteCopyBot -->"
             return tag
-        # Inline script: only small tracker inits are junk. A large inline
-        # script that merely mentions e.g. "analytics" is site code
-        # (animations, gameplay) and must survive.
-        if len(tag) < 2000 and is_junk(tag):
+        low = tag.lower()
+        if (len(tag) < 2000
+                and any(marker.lower() in low for marker in _TRACKER_INITS)
+                and not any(marker in low for marker in _SITE_CONFIG_MARKERS)):
             removed[0] += 1
             return "<!-- junk removed by SiteCopyBot -->"
         return tag
 
     html_text = re.sub(r"<script\b[^>]*>.*?</script>", script_repl, html_text,
                        flags=re.IGNORECASE | re.DOTALL)
-    html_text = sub(r"<iframe\b[^>]*>.*?</iframe>", html_text)
-    html_text = sub(r"<ins\b[^>]*class=\"[^\"]*adsbygoogle[^\"]*\"[^>]*>.*?</ins>", html_text)
-    html_text = sub(
+
+    def iframe_repl(match):
+        src = re.search(r"\bsrc\s*=\s*[\"']([^\"']*)", match.group(0),
+                        re.IGNORECASE)
+        if src and is_tracker_host(src.group(1)):
+            removed[0] += 1
+            return "<!-- junk removed by SiteCopyBot -->"
+        return match.group(0)
+
+    html_text = re.sub(r"<iframe\b[^>]*>.*?</iframe>", iframe_repl, html_text,
+                       flags=re.IGNORECASE | re.DOTALL)
+    html_text = re.sub(
+        r"<ins\b[^>]*class=\"[^\"]*adsbygoogle[^\"]*\"[^>]*>.*?</ins>",
+        lambda m: (removed.__setitem__(0, removed[0] + 1)
+                   or "<!-- junk removed by SiteCopyBot -->"),
+        html_text, flags=re.IGNORECASE | re.DOTALL)
+
+    def chat_div_repl(match):
+        # Only small chat containers; a large section whose class merely
+        # mentions chat is page content (menu/hero) and must survive.
+        if len(match.group(0)) < 3000:
+            removed[0] += 1
+            return "<!-- junk removed by SiteCopyBot -->"
+        return match.group(0)
+
+    html_text = re.sub(
         r"<(?:div|section)\b[^>]*(?:id|class)=\"[^\"]*(?:livechat|chat-widget|"
         r"crisp|intercom|tawk|goftino|raychat)[^\"]*\"[^>]*>.*?</(?:div|section)>",
-        html_text)
-    html_text = sub(r"<noscript\b[^>]*>.*?</noscript>", html_text)  # junk-only via is_junk
+        chat_div_repl, html_text, flags=re.IGNORECASE | re.DOTALL)
     return html_text, removed[0]
 
 
