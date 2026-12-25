@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.5"
+VERSION = "4.5.6"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -682,6 +682,18 @@ def auto_proxy_active() -> bool:
     return get_manual_proxy() is None and get_proxy() is not None
 
 
+def current_route_identity() -> str:
+    """Which network route a fetch would take right now (v4.5.6 tail
+    ledger): direct, the manual proxy, or a specific auto proxy."""
+    manual = get_manual_proxy()
+    if manual is not None:
+        return f"manual:{manual.identity}"
+    proxy = get_proxy()
+    if proxy is not None:
+        return f"auto:{proxy.identity}"
+    return "direct"
+
+
 def proxy_status_fa() -> str:
     manual = get_manual_proxy()
     mode_fa = {"always": "همیشه", "off": "خاموش",
@@ -1095,6 +1107,22 @@ _STALL_TIMEOUT = 10.0       # no bytes for this long -> abort attempt, retry
 _THROUGHPUT_WINDOW = 10.0   # slow-drip window
 _MIN_THROUGHPUT_BPS = 8192  # below this over a window -> abort attempt, retry
 _HEARTBEAT_SEC = 30.0       # progress/status heartbeat even with no completions
+# v4.5.6 ROOT tail fix. Live twice (v4.5.3 + v4.5.5): 5049 files done,
+# 6 left, timer rising, counter frozen forever. Cause: any
+# non-permanent error (403 via a free proxy, SSL failure, slow-drip)
+# requeued UNLIMITED with no per-file ledger, no route tracking and
+# no finish condition — deterministically-failing files looped
+# forever and were never listed. Now: in tail mode (few files left
+# or no progress) each file's attempts + distinct routes are
+# ledgered; after exhausting distinct routes (or many attempts on
+# the only route) the file is LISTED as failed and the copy
+# FINISHES; /resume requeues exactly those files with a fresh
+# ledger. Not a time cap: a slow-but-progressing file is never
+# dropped, only repeated failures across routes end the tail.
+_TAIL_MAX_ROUTES = 4        # distinct routes tried before listing
+_TAIL_MIN_ATTEMPTS = 8      # ...and at least this many attempts
+_TAIL_MAX_ATTEMPTS = 16     # single-route ceiling (direct/manual only)
+_TAIL_STALL_SEC = 30.0      # no progress in tail -> rotate route
 # v4.4.8: a pooled connection whose previous response was not fully
 # consumed (or that the server half-closed) is in a bad state machine
 # state: http.client raises CannotSendRequest("Request-sent") /
@@ -1130,6 +1158,13 @@ def _drop_conn(key) -> None:
             conn.close()
         except Exception:
             pass
+
+
+def _drop_all_conns() -> None:
+    """Forget every pooled keep-alive connection in this thread
+    (v4.5.6 tail mode: remaining files retry on fresh sockets)."""
+    for key in list(_conn_pool()):
+        _drop_conn(key)
 
 
 def _get_conn(scheme: str, host: str, port: int,
@@ -1407,7 +1442,7 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 "--proto", "=http,https",
                 "--compressed",
                 "--connect-timeout", "10",
-                "--speed-limit", "1024", "--speed-time", "10",
+                "--speed-limit", "8192", "--speed-time", "15",
                 "-A", USER_AGENT,
                 "-H", "Accept: text/html,application/xhtml+xml,text/css,*/*;q=0.8",
                 "-D", str(header_path),
@@ -1436,7 +1471,9 @@ def _fetch_with_curl(url: str, max_bytes: int, runner=None, cookie_header: str =
                 except OSError:
                     pass
                 args[1:1] = ["-K", str(cfg)]
-            proc = run(args, capture_output=True, timeout=3600)
+            # v4.5.6: one attempt is hard-bounded (was 3600s at
+            # >1KB/s trickle = a worker hostage for an hour).
+            proc = run(args, capture_output=True, timeout=600)
             if proc.returncode != 0:
                 detail = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
                 raise MirrorError(f"curl هم نتوانست وصل شود: {detail}")
@@ -2828,6 +2865,9 @@ class AssetDownloader:
         self._in_flight_urls: set[str] = set()
         self._terminal = 0
         self._delayed_protected: dict[str, float] = {}  # url -> ready (Retry-After/congestion)
+        self._ledger: dict[str, dict] = {}  # url -> attempts/routes/last_error (v4.5.6)
+        self.exhausted: list[str] = []      # route-exhausted, listed, resumable
+        self._tail_mode = False
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -2866,19 +2906,47 @@ class AssetDownloader:
                              + self._in_flight)
                 failures = len(self.failures)
                 total_bytes = self.base_bytes + self.total_bytes
+            tail = self.tail_info() if remaining <= 16 else []
             if self.status is not None:
                 self.status.update(phase="files", files_done=done,
                                    files_remaining=remaining,
                                    bytes=total_bytes, failures=failures,
-                                   force=force)
+                                   tail=tail, force=force)
             if done != self._last_progress_count:
                 self._last_progress_count = done
                 self._last_progress_time = now
             self._maybe_checkpoint()
             try:
-                self.progress(done, remaining)
+                self.progress(done, remaining, tail)
+            except TypeError:
+                try:
+                    self.progress(done, remaining)
+                except Exception:
+                    pass
             except Exception:
                 pass
+
+    def tail_info(self, limit: int = 8) -> list[dict]:
+        """Remaining files with attempts/routes/last error (v4.5.6):
+        the progress message names WHAT is stuck and WHY, instead of
+        a frozen counter. Host + basename only (status is public)."""
+        with self._lock:
+            urls = list(dict.fromkeys(
+                sorted(self._in_flight_urls) + list(self.queue)
+                + [u for _, _, u in sorted(self._delayed)]))
+            out = []
+            for url in urls[:limit]:
+                led = self._ledger.get(url) or {}
+                parsed = urllib.parse.urlparse(url)
+                out.append({
+                    "host": parsed.hostname or "",
+                    "file": urllib.parse.unquote(
+                        parsed.path.rsplit("/", 1)[-1])[:60] or "/",
+                    "attempts": led.get("attempts", 0),
+                    "routes": len(led.get("routes") or ()),
+                    "last_error": str(led.get("last_error") or "")[:120],
+                })
+            return out
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -2901,6 +2969,11 @@ class AssetDownloader:
                 "cap_skipped": self.cap_skipped,
                 "queue_skipped": self.queue_skipped,
                 "completed": self._completed,
+                "exhausted": list(self.exhausted),
+                "ledger": {u: {"attempts": v["attempts"],
+                               "routes": sorted(v["routes"]),
+                               "last_error": v["last_error"]}
+                           for u, v in self._ledger.items()},
             }
 
     def restore(self, state: dict) -> None:
@@ -2926,6 +2999,17 @@ class AssetDownloader:
             self.queued = set(self.queue)
             self._in_flight_urls = set()
             self._delayed_protected = {}
+            # v4.5.6: route-exhausted files are retried by /resume
+            # with a FRESH ledger (new routes may exist now); their
+            # listed-failure lines are removed until they fail again.
+            self.exhausted = []
+            self._ledger = {}
+            for url in state.get("exhausted") or []:
+                if url not in self.mapping and url not in self.queued:
+                    self.queue.appendleft(url)
+                    self.queued.add(url)
+                    self.failures = [f for f in self.failures
+                                     if not f.startswith(url + " —")]
             self.css_files = []
             self.js_files = []
             for key, target in (("css_files", self.css_files),
@@ -2978,6 +3062,7 @@ class AssetDownloader:
             return "failure"
         with self._lock:
             self.requests += 1
+        route_before = current_route_identity()
         try:
             result = self.fetch(url, config.max_file_bytes)
         except Exception as exc:  # one broken asset must not kill the copy
@@ -2988,6 +3073,31 @@ class AssetDownloader:
             # limiter halves this host's concurrency on congestion.
             if _is_retryable_asset_error(exc):
                 import random
+                with self._lock:
+                    led = self._ledger.setdefault(
+                        url, {"attempts": 0, "routes": set(),
+                              "last_error": ""})
+                    led["attempts"] += 1
+                    led["routes"].add(route_before)
+                    led["routes"].add(current_route_identity())
+                    led["last_error"] = str(exc)[:200]
+                    exhausted = self._tail_mode and (
+                        (len(led["routes"]) >= _TAIL_MAX_ROUTES
+                         and led["attempts"] >= _TAIL_MIN_ATTEMPTS)
+                        or led["attempts"] >= _TAIL_MAX_ATTEMPTS)
+                    if exhausted:
+                        if url not in self.exhausted:
+                            self.exhausted.append(url)
+                        self.failures.append(
+                            f"{url} — بعد از {led['attempts']} تلاش از "
+                            f"{len(led['routes'])} مسیر مختلف نیومد "
+                            f"(آخرین خطا: {led['last_error']})؛ کپی تموم "
+                            "شد تا گیر نکنه، با /resume دوباره تلاش می‌شه.")
+                        self.queued.discard(url)
+                if exhausted:
+                    self._note_terminal()
+                    self._report_progress(force=True)
+                    return "failure"
                 with self._lock:
                     tries = self._rate_retries.get(url, 0)
                     self._rate_retries[url] = tries + 1
@@ -3191,10 +3301,24 @@ class AssetDownloader:
                             self.queue.append(u)
                     self._maybe_checkpoint(force=True)
                     raise CopyCancelled()
-                # Tail stall: no progress 60s -> rotate proxy fast and
-                # force remaining through in parallel (v4.5.4).
-                if now - self._last_progress_time >= 60 and \
-                        now - self._tail_rotated_at >= 60:
+                # v4.5.6 tail mode: few files left -> all remaining
+                # in parallel (limiter bypassed), fresh connections,
+                # route rotation on stall, ledger exhaustion ends it.
+                with self._lock:
+                    _remaining_now = (len(self.queue) + len(self._delayed)
+                                      + self._in_flight)
+                if self._tail_mode and _remaining_now > max(64, workers * 2):
+                    self._tail_mode = False  # bulk resumed (discovered assets)
+                if not self._tail_mode and _remaining_now and \
+                        (_remaining_now <= max(16, workers)
+                         or now - self._last_progress_time >= 45):
+                    self._tail_mode = True
+                    _drop_all_conns()
+                    self._report_progress(force=True)
+                # Tail stall: no progress -> rotate proxy fast and
+                # force remaining through in parallel (v4.5.4/4.5.6).
+                if now - self._last_progress_time >= _TAIL_STALL_SEC and \
+                        now - self._tail_rotated_at >= _TAIL_STALL_SEC:
                     with self._lock:
                         remaining_tail = (len(self.queue) + len(self._delayed)
                                           + self._in_flight)
@@ -3213,6 +3337,7 @@ class AssetDownloader:
                             # Stamp AFTER the (possibly ~60s) search, so
                             # the next stall window is a full 60s.
                             self._tail_rotated_at = time.time()
+                            _drop_all_conns()
                         self._maybe_checkpoint(force=True)
                 with self._lock:
                     # Move due delayed requeues back to the main queue.
@@ -3234,7 +3359,9 @@ class AssetDownloader:
                                 continue
                             host = (urllib.parse.urlparse(url).hostname
                                     or "").lower()
-                            if not self.limiter.try_acquire(host):
+                            if self._tail_mode:
+                                self.limiter.force_acquire(host)
+                            elif not self.limiter.try_acquire(host):
                                 still_queued.append(url)
                                 continue
                             self.queued.discard(url)
@@ -8200,14 +8327,23 @@ class TelegramBot:
                 sec = int(time.time() - job_started)
                 return f"{sec // 60}:{sec % 60:02d}"
 
-            def progress(done: int, remaining: int) -> None:
+            def progress(done: int, remaining: int, tail=None) -> None:
                 now = time.time()
                 if progress_id and now - last_edit[0] >= 3:
                     last_edit[0] = now
-                    self.edit_message(
-                        chat_id, progress_id,
-                        f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، {remaining} مورد مونده. ⏳ ({_elapsed()})\n{url}",
-                    )
+                    text = (f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، "
+                            f"{remaining} مورد مونده. ⏳ ({_elapsed()})\n{url}")
+                    if tail:
+                        lines = []
+                        for item in tail[:6]:
+                            line = (f"• {item['host']}/{item['file']} "
+                                    f"(تلاش {item['attempts']}، "
+                                    f"{item['routes']} مسیر)")
+                            if item.get("last_error"):
+                                line += f" — {item['last_error'][:80]}"
+                            lines.append(line)
+                        text += "\n⏳ مونده‌ها:\n" + "\n".join(lines)
+                    self.edit_message(chat_id, progress_id, text)
 
             def preflight_progress(elapsed: float, checked: int,
                                    sampled: int) -> None:

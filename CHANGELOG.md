@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.5.6
+- **Root tail-stall fix**: live twice a copy froze at ~5049 files with 6 left, timer rising, counter frozen forever. Cause: any non-permanent error (403 via a free proxy, SSL failure, slow-drip) requeued unlimited with no per-file ledger, no route tracking and no finish condition, so deterministically-failing files looped forever, unlisted. Now tail mode (few files left or 45s no progress) runs all remaining files in parallel on fresh connections, rotates the route after 30s without progress, and ledgers each file's attempts + distinct routes + last error; after exhausting distinct routes (≥4 routes and ≥8 attempts, or 16 attempts on a single route) the file is listed as failed and the copy finishes — `/resume` requeues exactly those files with a fresh ledger. Not a time cap: slow-but-progressing files are never dropped.
+- **Tail visibility**: progress message and `_status.json` name the remaining host/file with attempts, route count and last error instead of a frozen counter.
+- **Bounded attempts**: curl fallback hard-bounded (600s, `--speed-limit 8192 --speed-time 15`; was 3600s at >1KB/s trickle).
+- 278 tests.
+
 ## v4.5.5
 - **Overnight audit fixes**: proxy thundering-herd guard (`rotate_auto_proxy(expected_identity)` no-op when already rotated, single-flight proxy search, initial-retry deadline + rotation cap); tail-stall counts in-flight files, stamps rotation after the search, progress counts unique files (redirect aliases once), terminal failures count as progress, stall clock resets at download start; `AUTO_PROXY=off` clears the pool and `get_proxy()` respects the mode.
 - **Resume safety**: copy-job errors no longer delete a job with a checkpoint (kept resumable with a `/resume` message); snapshots include in-flight asset URLs and restore requeues them; asset mapping/hash commit only after an atomic temp+replace write (rollback on error, collision-suffix loop); single-page `_pages_tmp` spool removed from output/zip/preview; `save_job_state` uses a unique tmp file + lock.
