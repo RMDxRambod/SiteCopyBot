@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.6.4"
+VERSION = "4.6.5"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2471,7 +2471,12 @@ def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str],
         if "${" in ref or "*" in ref or "<" in ref or "\\" in ref:
             return match.group(0)
         before = js_text[max(0, match.start() - 16):match.start()].rstrip()
-        is_static_import = before.endswith(("from", "import"))
+        # Dynamic import("...") resolves against the MODULE file, not the
+        # page (v4.6.5): __SITECOPY_BASE__+"assets/scene.js" inside
+        # assets/landing.js became assets/assets/scene.js (404) and the
+        # whole scene/particle/spine/video module never loaded.
+        is_dynamic_import = before.endswith(("import(", "import ("))
+        is_static_import = before.endswith(("from", "import")) or is_dynamic_import
         after = js_text[match.end():match.end() + 8].lstrip()
         if after.startswith(":") and before.endswith(("{", ",")):
             return match.group(0)  # object key, not a URL value
@@ -3030,6 +3035,13 @@ def collect_page_links(html_text: str, base_url: str, main_host: str) -> list[st
         m = re.search(r"src\s*=\s*[\"\']([^\"\']+)[\"\']", tag.group(0), re.IGNORECASE)
         if m:
             consider(m.group(1))
+    # v4.6.5: subdomain roots that only appear in inline config JSON
+    # (e.g. SHELTER_CONFIG links.cloud = https://cloud.example.com/) have
+    # no anchor, so that whole subdomain was never crawled. Seed
+    # page-like absolute same-site URLs found anywhere in the HTML;
+    # asset/API URLs are filtered by consider().
+    for m in re.finditer(r"https?://[^\s\"\'<>\\)]+", html_text):
+        consider(m.group(0).rstrip(".,;"))
     return found
 
 

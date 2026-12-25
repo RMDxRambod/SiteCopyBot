@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.6.5
+- **Dynamic-import root fix (animations, proven live)**: CSP was already gone and every local ref returned 200, yet particle morph/spine/gameplay video stayed dead. Cause: `import("/assets/scene.js")` inside `assets/landing.js` was rewritten to `__SITECOPY_BASE__+"assets/scene.js"`; dynamic import resolves against the MODULE file, not the page, producing `assets/assets/scene.js` (404, verified live). Dynamic imports now get a literal module-relative specifier like static imports.
+- **Subdomain seeding from inline config**: a subdomain root that only appears in inline config JSON (e.g. `links.cloud`) had no anchor and was never crawled (293 vs 598 pages). Page-like absolute same-site URLs in HTML now seed the crawl; asset/API URLs stay filtered.
+- 319 tests.
+
 ## v4.6.4
 - **CSP hash root fix (animations)**: a mirrored page's CSP meta pins sha256 hashes of the original inline scripts; rewriting an inline config script (e.g. `window.SHELTER_CONFIG` with spine/particle/gameplay-video assets) invalidated its hash, so the browser silently blocked it — morph/spine/video fell back to fade/black even though every file existed (verified by hashing live preview inline scripts vs its CSP). Enforcing CSP meta is now dropped in the copy (report-only kept); SRI `integrity` attributes are stripped for the same reason.
 - 316 tests.
