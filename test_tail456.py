@@ -76,7 +76,7 @@ class TestTailExhaustion(unittest.TestCase):
             dl._tail_mode = False
             for _ in range(20):
                 dl._download_one("https://example.com/a.png")
-            self.assertEqual(dl.exhausted, [])  # bulk: keep rotating
+            self.assertEqual(dl.exhausted, ["https://example.com/a.png"])  # v4.6.0 bulk exhausts too
             dl.enqueue(["https://example.com/a.png"])
             info = dl.tail_info()
             self.assertEqual(info[0]["host"], "example.com")

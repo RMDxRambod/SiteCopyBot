@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.9"
+VERSION = "4.6.0"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -1123,6 +1123,45 @@ _TAIL_MAX_ROUTES = 4        # distinct routes tried before listing
 _TAIL_MIN_ATTEMPTS = 8      # ...and at least this many attempts
 _TAIL_MAX_ATTEMPTS = 16     # single-route ceiling (direct/manual only)
 _TAIL_STALL_SEC = 30.0      # no progress in tail -> rotate route
+# v4.6.0 BULK stall root fix. Live v4.5.9: 5045 done, 573 left,
+# frozen, 762 failures. Tail mode exited whenever remaining > 64,
+# so ledger exhaustion (tail-only) never fired for a large failing
+# bulk (API/query variants + external media retrying forever).
+# Now exhaustion applies in bulk too; external non-site media gets
+# lower priority and a shorter ledger; site-domain files keep the
+# full ledger, are never dropped silently (listed + /resume).
+_EXT_MAX_ROUTES = 3
+_EXT_MIN_ATTEMPTS = 6
+_EXT_MAX_ATTEMPTS = 10
+_VOLATILE_QUERY_KEYS = {"_", "cache", "cachebust", "cache_bust",
+                        "timestamp", "fbclid", "gclid", "msclkid"}
+_MEDIA_EXTS = (".mp3", ".mp4", ".m4a", ".m4v", ".webm", ".mov",
+               ".ogg", ".wav", ".flac", ".opus", ".aac", ".avi",
+               ".mkv", ".m3u8", ".mpd")
+
+
+def normalize_asset_url(url: str) -> str:
+    """Dedupe key: API/query variants differing only by volatile
+    params, param order, fragment, host case or default port are
+    ONE asset (v4.6.0). Meaningful params are preserved."""
+    try:
+        u = urllib.parse.urlparse(url)
+    except Exception:
+        return url
+    host = (u.hostname or "").lower()
+    port = u.port
+    if (u.scheme, port) in (("http", 80), ("https", 443)):
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    pairs = [(k, v) for k, v in urllib.parse.parse_qsl(
+        u.query, keep_blank_values=True)
+        if k.lower() not in _VOLATILE_QUERY_KEYS
+        and not k.lower().startswith("utm_")]
+    pairs.sort()
+    return urllib.parse.urlunparse(
+        (u.scheme.lower(), netloc, u.path, "",
+         urllib.parse.urlencode(pairs), ""))
+
 # v4.4.8: a pooled connection whose previous response was not fully
 # consumed (or that the server half-closed) is in a bad state machine
 # state: http.client raises CannotSendRequest("Request-sent") /
@@ -3158,6 +3197,8 @@ class AssetDownloader:
         self._ledger: dict[str, dict] = {}  # url -> attempts/routes/last_error (v4.5.6)
         self.exhausted: list[str] = []      # route-exhausted, listed, resumable
         self._tail_mode = False
+        self._norm_seen: set[str] = set()
+        self._last_error = ""
 
     def enqueue(self, urls) -> None:
         with self._lock:
@@ -3166,12 +3207,16 @@ class AssetDownloader:
                     continue
                 if url in self.seen or url in self.queued:
                     continue
+                norm = normalize_asset_url(url)
+                if norm in self._norm_seen:
+                    continue  # API/query variant of a known asset
                 queue_cap = getattr(self.config, "max_asset_queue", 0) or MAX_ASSET_QUEUE
                 if queue_cap > 0 and len(self.queue) >= queue_cap:
                     self.queue_skipped += 1
                     continue
                 self.queue.append(url)
                 self.queued.add(url)
+                self._norm_seen.add(norm)
 
     def _note_terminal(self) -> None:
         """Any terminal outcome (success/permanent failure/cap) is
@@ -3197,24 +3242,65 @@ class AssetDownloader:
                 failures = len(self.failures)
                 total_bytes = self.base_bytes + self.total_bytes
             tail = self.tail_info() if remaining <= 16 else []
+            breakdown = self.remaining_breakdown()
             if self.status is not None:
                 self.status.update(phase="files", files_done=done,
                                    files_remaining=remaining,
                                    bytes=total_bytes, failures=failures,
-                                   tail=tail, force=force)
+                                   tail=tail,
+                                   remaining_breakdown=breakdown,
+                                   force=force)
             if done != self._last_progress_count:
                 self._last_progress_count = done
                 self._last_progress_time = now
             self._maybe_checkpoint()
             try:
-                self.progress(done, remaining, tail)
+                self.progress(done, remaining, tail, breakdown)
             except TypeError:
                 try:
-                    self.progress(done, remaining)
+                    self.progress(done, remaining, tail)
+                except TypeError:
+                    try:
+                        self.progress(done, remaining)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
             except Exception:
                 pass
+
+    def _is_external_media(self, url: str) -> bool:
+        u = urllib.parse.urlparse(url)
+        return (not same_site_host(u.hostname or "", self.main_host)
+                and u.path.lower().endswith(_MEDIA_EXTS))
+
+    def remaining_breakdown(self) -> dict:
+        """Remaining by host/type + last error (v4.6.0): a frozen
+        bulk counter must say WHAT is left and WHY."""
+        with self._lock:
+            urls = list(dict.fromkeys(
+                list(self._in_flight_urls) + list(self.queue)
+                + [u for _, _, u in self._delayed]))
+            hosts: dict[str, int] = {}
+            types: dict[str, int] = {}
+            site = external = 0
+            for url in urls:
+                u = urllib.parse.urlparse(url)
+                host = (u.hostname or "").lower()
+                hosts[host] = hosts.get(host, 0) + 1
+                ext = u.path.rsplit(".", 1)[-1].lower()[:8] \
+                    if "." in u.path.rsplit("/", 1)[-1] else "api"
+                types[ext] = types.get(ext, 0) + 1
+                if same_site_host(host, self.main_host):
+                    site += 1
+                else:
+                    external += 1
+            return {"site": site, "external": external,
+                    "hosts": dict(sorted(hosts.items(),
+                                         key=lambda kv: -kv[1])[:5]),
+                    "types": dict(sorted(types.items(),
+                                         key=lambda kv: -kv[1])[:5]),
+                    "last_error": self._last_error[:120]}
 
     def tail_info(self, limit: int = 8) -> list[dict]:
         """Remaining files with attempts/routes/last error (v4.5.6):
@@ -3282,11 +3368,15 @@ class AssetDownloader:
             self._completed = int(state.get("completed") or 0)
             # Done files are never re-downloaded; only remaining queue.
             self.seen = set(self.mapping)
+            self._norm_seen = {normalize_asset_url(u)
+                               for u in self.mapping}
             _restore_urls = list(state.get("in_flight") or []) + \
                 list(state.get("queue") or [])
             self.queue = deque(dict.fromkeys(
                 u for u in _restore_urls if u not in self.mapping))
             self.queued = set(self.queue)
+            self._norm_seen |= {normalize_asset_url(u)
+                                for u in self.queue}
             self._in_flight_urls = set()
             self._delayed_protected = {}
             # v4.5.6: route-exhausted files are retried by /resume
@@ -3371,10 +3461,15 @@ class AssetDownloader:
                     led["routes"].add(route_before)
                     led["routes"].add(current_route_identity())
                     led["last_error"] = str(exc)[:200]
-                    exhausted = self._tail_mode and (
-                        (len(led["routes"]) >= _TAIL_MAX_ROUTES
-                         and led["attempts"] >= _TAIL_MIN_ATTEMPTS)
-                        or led["attempts"] >= _TAIL_MAX_ATTEMPTS)
+                    self._last_error = led["last_error"]
+                    _ext = self._is_external_media(url)
+                    _mr = _EXT_MAX_ROUTES if _ext else _TAIL_MAX_ROUTES
+                    _ma = _EXT_MIN_ATTEMPTS if _ext else _TAIL_MIN_ATTEMPTS
+                    _cap = _EXT_MAX_ATTEMPTS if _ext else _TAIL_MAX_ATTEMPTS
+                    exhausted = (
+                        (len(led["routes"]) >= _mr
+                         and led["attempts"] >= _ma)
+                        or led["attempts"] >= _cap)
                     if exhausted:
                         if url not in self.exhausted:
                             self.exhausted.append(url)
@@ -3646,6 +3741,11 @@ class AssetDownloader:
                     # Submit only what each host's adaptive limit allows;
                     # scan past blocked hosts so other hosts keep flowing.
                     if not self.disk_stopped:
+                        # Site files first; external media fills slots
+                        # after (v4.6.0) — whole site before junk.
+                        self.queue = deque(sorted(
+                            self.queue,
+                            key=lambda u: self._is_external_media(u)))
                         still_queued = deque()
                         for url in self.queue:
                             if len(pending) >= workers or \
@@ -8772,12 +8872,21 @@ class TelegramBot:
                 sec = int(time.time() - job_started)
                 return f"{sec // 60}:{sec % 60:02d}"
 
-            def progress(done: int, remaining: int, tail=None) -> None:
+            def progress(done: int, remaining: int, tail=None, breakdown=None) -> None:
                 now = time.time()
                 if progress_id and now - last_edit[0] >= 3:
                     last_edit[0] = now
                     text = (f"📦 مرحله فایل‌ها: {done} فایل گرفته شد، "
                             f"{remaining} مورد مونده. ⏳ ({_elapsed()})\n{url}")
+                    if breakdown and remaining > 16:
+                        hosts = ", ".join(
+                            f"{h}: {n}" for h, n in
+                            list(breakdown.get("hosts", {}).items())[:3])
+                        text += (f"\n🧭 مونده: سایت {breakdown.get('site', 0)}"
+                                 f" | خارجی {breakdown.get('external', 0)}"
+                                 + (f" ({hosts})" if hosts else ""))
+                        if breakdown.get("last_error"):
+                            text += f"\n⚠️ آخرین خطا: {breakdown['last_error'][:80]}"
                     if tail:
                         lines = []
                         for item in tail[:6]:

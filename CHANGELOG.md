@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.6.0
+- **Bulk stall root fix**: live 5045 files done, 573 left, counter frozen — tail mode exited above 64 remaining, so route-exhaustion never fired for a large failing bulk (API/query variants + external media retrying forever). Ledger exhaustion now applies in bulk too; external non-site media is lower priority with a shorter ledger, site-domain files keep the full ledger and are listed + resumable, never dropped silently.
+- **API/query dedupe**: variants differing only by volatile params, order, fragment, host case or default port are one asset.
+- **Progress breakdown**: remaining by site/external, top hosts/types and last error in the progress message and `_status.json`.
+- 298 tests.
+
 ## v4.5.9
 - **Preview runtime fidelity**: sheltertm preview sections (menu overlay, hero particles, game list) stayed blank/broken because runtime JS fetched root-relative API URLs (`/wp-json/...`, `admin-ajax.php`) that 404 under the preview sub-path, and dynamically-set media srcs were never rerouted. Now API endpoints found in HTML/JS/JSON/data-* are downloaded as local copies, JS API strings are rewritten, static ES imports get literal relative specifiers, embedded media inside Elementor-style `data-settings` JSON is rewritten, and every page gets a runtime shim: fetch/XHR reroute same-origin requests to local copies and replay downloaded API JSON, non-replayable API POSTs stub to empty JSON instead of hanging, WebSocket stubs gracefully, and a MutationObserver rewrites dynamically-set src/poster/data-video attributes. The shim never contacts the original site.
 - **Junk stripper safety**: only known tracker/chat hosts are removed (a site's own `/js/analytics.js`/`chat-widget.js` survives), inline site config (`ajaxurl`, Elementor, GSAP) is never deleted, and large sections whose class merely mentions chat are kept.
