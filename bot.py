@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.6.3"
+VERSION = "4.6.4"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2266,6 +2266,21 @@ _STYLE_ATTR_RE = re.compile(r"""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGN
 _CSS_URL_RE = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)""", re.IGNORECASE)
 _CSS_IMPORT_RE = re.compile(r"""@import\s+(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 _BASE_TAG_RE = re.compile(r"<base\b[^>]*>", re.IGNORECASE)
+# v4.6.4: a mirrored page's CSP meta pins sha256 hashes of the ORIGINAL
+# inline scripts (and script-src 'self' of the original origin). Rewriting
+# any inline config script (e.g. window.SHELTER_CONFIG={...assets/games...})
+# invalidates its hash, so the browser silently BLOCKS it: scene/spine/
+# particle morph and gameplay-video code then run without their config and
+# fall back to plain fades/black cards even though every file exists.
+# The copy is a static mirror on another origin, so the origin CSP cannot
+# apply; drop the enforcing meta (report-only is harmless, kept).
+_CSP_META_RE = re.compile(
+    r"<meta\b[^>]*http-equiv\s*=\s*[\"']?content-security-policy(?![-\w])[\"']?[^>]*>",
+    re.IGNORECASE)
+# Same class: SRI integrity pins original bytes of external JS/CSS; a
+# rewritten local file no longer matches and the browser blocks it.
+_INTEGRITY_ATTR_RE = re.compile(
+    r"\s+integrity\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGNORECASE)
 
 
 def _clean_ref(ref: str) -> str:
@@ -2566,6 +2581,10 @@ try{var mo=new MutationObserver(function(muts){muts.forEach(function(mu){
 def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
                  from_dir: str = "", page_mapping: dict[str, str] | None = None) -> str:
     html_text = _BASE_TAG_RE.sub("<!-- base tag removed by SiteCopyBot -->", html_text)
+    html_text = _CSP_META_RE.sub(
+        "<!-- CSP meta removed by SiteCopyBot (hashes invalid after rewrite) -->",
+        html_text)
+    html_text = _INTEGRITY_ATTR_RE.sub("", html_text)
 
     def replace_tag(match: re.Match) -> str:
         tag_text = match.group(0)

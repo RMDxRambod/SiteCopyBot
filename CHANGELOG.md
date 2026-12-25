@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.6.4
+- **CSP hash root fix (animations)**: a mirrored page's CSP meta pins sha256 hashes of the original inline scripts; rewriting an inline config script (e.g. `window.SHELTER_CONFIG` with spine/particle/gameplay-video assets) invalidated its hash, so the browser silently blocked it — morph/spine/video fell back to fade/black even though every file existed (verified by hashing live preview inline scripts vs its CSP). Enforcing CSP meta is now dropped in the copy (report-only kept); SRI `integrity` attributes are stripped for the same reason.
+- 316 tests.
+
 ## v4.6.3
 - **Telegram proxy sources**: auto-proxy finder also scrapes public Telegram channels (`t.me/s/<channel>`, default freeproxysocks5/proxy_lists/mtproxy_lists, `PROXY_TG_CHANNELS` env, `none` disables), parsing ip:port and t.me/socks links; candidates tested vs target like list candidates. Curl fallback for list fetching.
 - 313 tests.
