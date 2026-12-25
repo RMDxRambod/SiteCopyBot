@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.5.8
+- **Preview media/animation completeness**: live sheltertm copy (5051 files) still missed films/animations in preview. Causes: cleanup deleted runtime-loaded media/code/data with no textual reference; Elementor-style JSON in `data-settings` and custom-element `src` (lottie-player) were never collected; JS template/concatenated absolute media refs were skipped; `.ogg/.mov/.m4v/.lottie/.riv/.glb/.vtt/.m3u8/.mpd` were unknown extensions; Lottie/JSON/HLS files were not scanned for their own media. All fixed; CSS `image-set()` quoted refs collected too.
+- 290 tests.
+
 ## v4.5.7
 - **Finalize progress phases**: after the file tail exhausted, the progress message froze at the files phase while link-rewriting, cleanup, image optimizing, zipping, preview copying and result delivery ran silently for minutes. Now each phase edits the same message with a real percent grounded in counted files/bytes (zip and preview by bytes + files, rewrite/cleanup/optimize by files, download-link copy by bytes; direct Telegram send shows phase + size with no invented %). A heartbeat re-edits at least every 10s even when no counter moves, and `_status.json` carries the same phase + `finalize_done/total/percent`.
 - 286 tests.

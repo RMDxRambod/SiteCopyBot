@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.7"
+VERSION = "4.5.8"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2017,6 +2017,10 @@ _DATA_ASSET_NAMES = {
     "data-background", "data-poster", "data-image", "data-img", "data-file",
     "data-media", "data-source", "data-url", "data-href", "data-lazy-src",
 }
+_EMBEDDED_MEDIA_RE = re.compile(
+    r"(?<![\w./-])(?:https?://|//|/)[^\s\"'<>\\]+?\.(?:mp4|webm|mov|m4v|mp3|wav|ogg|m4a|"
+    r"json|lottie|riv|glb|gltf|vtt|m3u8|mpd|png|jpe?g|gif|webp|svg|avif)"
+    r"(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
 _STYLE_BLOCK_RE = re.compile(r"(<style\b[^>]*>)(.*?)(</style>)", re.IGNORECASE | re.DOTALL)
 _STYLE_ATTR_RE = re.compile(r"""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 _CSS_URL_RE = re.compile(r"""url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)""", re.IGNORECASE)
@@ -2067,6 +2071,10 @@ def collect_css_assets(css_text: str, base_url: str) -> list[str]:
     found: list[str] = []
     for match in _CSS_URL_RE.finditer(css_text):
         ref = next(g for g in match.groups() if g is not None)
+        resolved = _resolve_ref(ref, base_url)
+        if resolved:
+            found.append(resolved)
+    for ref in _EMBEDDED_MEDIA_RE.findall(css_text):  # image-set("x.webp")
         resolved = _resolve_ref(ref, base_url)
         if resolved:
             found.append(resolved)
@@ -2122,6 +2130,22 @@ def collect_html_assets(html_text: str, base_url: str) -> list[str]:
         for attr in _DATA_ATTR_RE.finditer(tag.group(0)):
             ref = next(g for g in attr.groups()[1:] if g is not None)
             if ref and _looks_like_asset_ref(attr.group(1), ref):
+                resolved = _resolve_ref(ref, base_url)
+                if resolved:
+                    found.append(resolved)
+            # Elementor-style data-settings="{&quot;video&quot;:...}" and
+            # other JSON/embedded values: pull media URLs out of ANY
+            # data-* value (v4.5.8; sheltertm animations hid there).
+            if ref:
+                for embedded in _EMBEDDED_MEDIA_RE.findall(html_lib.unescape(ref)):
+                    resolved = _resolve_ref(embedded, base_url)
+                    if resolved:
+                        found.append(resolved)
+    # Custom elements (<lottie-player src=...>, <model-viewer src=...>)
+    for tag in _ANY_TAG_RE.finditer(html_text):
+        for attr in _ATTR_RE.finditer(tag.group(0)):
+            ref = next(g for g in attr.groups()[1:] if g is not None)
+            if ref and posixpath.splitext(ref.split("?")[0])[1].lower() in _JS_ASSET_EXTS:
                 resolved = _resolve_ref(ref, base_url)
                 if resolved:
                     found.append(resolved)
@@ -2310,7 +2334,9 @@ def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
 _JS_ASSET_EXTS = {
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
     ".ico", ".avif", ".woff", ".woff2", ".ttf", ".otf", ".json", ".mp4",
-    ".webm", ".mp3", ".wav",
+    ".webm", ".mp3", ".wav", ".ogg", ".mov", ".m4v", ".m4a", ".flac",
+    ".opus", ".vtt", ".m3u8", ".mpd", ".lottie", ".riv", ".glb", ".gltf",
+    ".wasm", ".ts",
 }
 _JS_STRING_RE = re.compile(r"""["'`]([^"'`\s]{3,300})["'`]""")
 _ASSET_PATH_CHARS_RE = re.compile(r"^[\w\-./~%:@+]+(\?[\w\-=&%+.]*)?$")
@@ -2343,7 +2369,7 @@ def scan_js_assets(js_text: str, js_url: str, limit: int = 500) -> list[str]:
         if "/" not in ref:
             # Bare media filenames (gameplay playlists) resolve next to the
             # JS file; other bare names are too often junk strings.
-            if ext not in (".mp4", ".webm", ".mp3", ".wav", ".ogg", ".mov"):
+            if ext not in (".mp4", ".webm", ".mp3", ".wav", ".ogg", ".mov", ".m4v", ".json", ".lottie", ".riv", ".glb", ".vtt", ".m3u8"):
                 continue
             resolved = urllib.parse.urljoin(js_url, ref)
             parsed = urllib.parse.urlparse(resolved)
@@ -2371,6 +2397,14 @@ def scan_js_assets(js_text: str, js_url: str, limit: int = 500) -> list[str]:
             clean = encode_url(urllib.parse.urlunparse(parsed._replace(fragment="")))
             if clean not in found:
                 found.append(clean)
+    # Template literals / concatenation: `.../${name}.mp4` static full
+    # refs and absolute media paths anywhere in the source (v4.5.8).
+    for ref in _EMBEDDED_MEDIA_RE.findall(js_text):
+        if "${" in ref or "*" in ref:
+            continue
+        resolved = _resolve_ref(ref, js_url)
+        if resolved and resolved not in found and len(found) < limit:
+            found.append(resolved)
     return found
 
 
@@ -3291,8 +3325,11 @@ class AssetDownloader:
                                     "application/x-javascript")
             or low_local.endswith((".js", ".mjs"))
         )
-        is_manifest = low_local.endswith((".webmanifest", ".json")) or \
-            result.content_type in ("application/manifest+json", "application/json")
+        is_manifest = low_local.endswith(
+            (".webmanifest", ".json", ".m3u8", ".mpd", ".lottie")) or \
+            result.content_type in ("application/manifest+json", "application/json",
+                                    "application/vnd.apple.mpegurl",
+                                    "application/dash+xml")
         text = ""
         if is_css or is_js or is_manifest:
             try:
@@ -3306,7 +3343,10 @@ class AssetDownloader:
             discovered = scan_js_assets(text, result.final_url)
             payload = result.data
         elif is_manifest:
-            discovered = collect_manifest_icons(text, result.final_url)
+            # Lottie/animation JSON references images by bare name;
+            # generic JSON may carry media URLs (v4.5.8).
+            discovered = (collect_manifest_icons(text, result.final_url)
+                          + scan_js_assets(text, result.final_url))
             payload = result.data
         else:
             payload = result.data
@@ -6747,7 +6787,11 @@ def optimize_images(dest_dir: Path, max_dim: int = 1920, quality: int = 82,
 
 _TEXT_EXTS = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".webmanifest",
               ".txt", ".xml", ".svg"}
-_KEEP_EXTS = {".html", ".htm", ".txt", ".ico"}
+_KEEP_EXTS = {".html", ".htm", ".txt", ".ico", ".js", ".mjs", ".css",
+              ".json", ".webmanifest", ".mp4", ".webm", ".mov", ".m4v",
+              ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".opus", ".vtt",
+              ".m3u8", ".mpd", ".ts", ".lottie", ".riv", ".glb", ".gltf",
+              ".wasm", ".gif", ".svg"}  # runtime-loaded: textual refs miss them (v4.5.8)
 
 
 def cleanup_unused_assets(dest_dir: Path, progress=None) -> dict:
