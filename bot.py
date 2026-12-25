@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.6.2"
+VERSION = "4.6.3"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -630,6 +630,11 @@ _AUTO_PROXY_LIST_URLS = (
     "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/socks5.txt",
     "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/Stable/socks4.txt",
 )
+# v4.6.3: Telegram public channels as proxy sources (user request).
+# t.me/s/<channel> pages are parsed for ip:port and t.me/socks links;
+# candidates are tested vs target exactly like list candidates.
+# PROXY_TG_CHANNELS env: comma list overrides, empty/none disables.
+_AUTO_PROXY_TG_CHANNELS = ("freeproxysocks5", "proxy_lists", "mtproxy_lists")
 _AUTO_PROXY_CACHE_TTL = 1800.0
 _AUTO_PROXY_TEST_BUDGET_SEC = 60.0
 
@@ -722,7 +727,7 @@ def proxy_status_fa() -> str:
         lines.append(f"پراکسی فعلی: {current.masked} (استخر: {pool} تا سالم)")
     else:
         lines.append("اگه سایت آی‌پی هاست رو بلاک کنه، ربات خودش از "
-                     "لیست‌های عمومی پروکسی SOCKS5/SOCKS4/HTTP سالم پیدا "
+                     "لیست‌های عمومی و کانال‌های تلگرام پروکسی SOCKS5/SOCKS4/HTTP سالم پیدا "
                      "می‌کنه و از اون مسیر کپی می‌زنه.")
     lines.append("با کوکی لاگین/رمز هیچ‌وقت از پروکسی رایگان رد نمی‌شه. "
                  "چرخش وسط کپی: /proxy rotate یا دکمه «🔄 عوض کن پروکسی رو». "
@@ -766,12 +771,63 @@ def _parse_proxy_candidates(text: str, scheme: str = "socks5") -> list[ProxyConf
     return out
 
 
+def _proxy_tg_channels() -> list[str]:
+    raw = os.environ.get("PROXY_TG_CHANNELS")
+    if raw is None:
+        return list(_AUTO_PROXY_TG_CHANNELS)
+    names = []
+    for part in re.split(r"[,\s]+", raw.strip()):
+        name = part.strip().lstrip("@").strip("/")
+        if name.lower() in ("", "none", "off", "0"):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_]{3,64}", name):
+            names.append(name)
+    return names
+
+
+def _parse_tg_proxy_page(page_html: str) -> list[ProxyConfig]:
+    """Extract SOCKS candidates from a t.me/s/<channel> page: socks
+    share links (t.me/socks?server=&port=&user=&pass=, tg://socks)
+    first, then bare ip:port mentions in post text."""
+    text = html_lib.unescape(page_html or "")
+    lines: list[str] = []
+    for m in re.finditer(r"(?:t\.me/socks|tg://socks)\?([^\s\"\'<>]+)", text):
+        qs = urllib.parse.parse_qs(m.group(1))
+        server = (qs.get("server") or [""])[0]
+        port = (qs.get("port") or [""])[0]
+        if not server or not port.isdigit():
+            continue
+        user = (qs.get("user") or [""])[0]
+        pw = (qs.get("pass") or [""])[0]
+        auth = ""
+        if user:
+            auth = urllib.parse.quote(user, safe="")
+            if pw:
+                auth += ":" + urllib.parse.quote(pw, safe="")
+            auth += "@"
+        lines.append(f"socks5://{auth}{server}:{port}")
+    for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b", text):
+        lines.append(f"{m.group(1)}:{m.group(2)}")
+    return _parse_proxy_candidates("\n".join(lines))
+
+
 def _fetch_proxy_list(url: str, timeout: float = 10.0) -> str:
     """Fetch a public proxy list DIRECTLY (never via a proxy)."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        return resp.read(2_000_000).decode("utf-8", "ignore")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read(2_000_000).decode("utf-8", "ignore")
+    except Exception:
+        # Some hosts (t.me) break urllib TLS on some networks; curl
+        # fallback, still direct (no proxy env).
+        out = subprocess.run(
+            ["curl", "-fsSL", "--max-time", str(int(timeout)),
+             "-A", USER_AGENT, url],
+            capture_output=True, timeout=timeout + 5)
+        if out.returncode != 0:
+            raise
+        return out.stdout[:2_000_000].decode("utf-8", "ignore")
 
 
 def _test_proxy_candidate(cfg: ProxyConfig, target_host: str,
@@ -842,6 +898,14 @@ def _find_auto_proxies_locked(target_host: str, target_port: int = 443,
                 candidates.append(cfg)
     add(_parse_proxy_candidates("\n".join(_AUTO_PROXY_SEEDS)))
     fetch_list = list_fetcher or _fetch_proxy_list
+    for channel in _proxy_tg_channels():
+        if time.time() >= deadline:
+            break
+        try:
+            add(_parse_tg_proxy_page(
+                fetch_list(f"https://t.me/s/{channel}"))[:70])
+        except Exception:
+            continue
     for url in _AUTO_PROXY_LIST_URLS:
         if time.time() >= deadline:
             break
@@ -850,7 +914,7 @@ def _find_auto_proxies_locked(target_host: str, target_port: int = 443,
             add(_parse_proxy_candidates(fetch_list(url), scheme))
         except Exception:
             continue
-    candidates = candidates[:120]
+    candidates = candidates[:200]
     test = tester or _test_proxy_candidate
     working: list[tuple[float, ProxyConfig]] = []
     if candidates:

@@ -73,7 +73,7 @@ class Test1ProxyHerd(ProxyBase):
         self.assertEqual(len(results), 3)
         self.assertTrue(all(r and r[0].host == "9.9.9.9" for r in results))
         # One search only: 3 list URLs fetched once, waiters hit cache.
-        self.assertEqual(len(list_calls), 3)
+        self.assertEqual(len(list_calls), 6)  # 3 lists + 3 telegram channels (v4.6.3)
 
     def test_initial_loop_deadline_blocks_rotation(self):
         _activate_two()

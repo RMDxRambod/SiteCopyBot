@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.6.3
+- **Telegram proxy sources**: auto-proxy finder also scrapes public Telegram channels (`t.me/s/<channel>`, default freeproxysocks5/proxy_lists/mtproxy_lists, `PROXY_TG_CHANNELS` env, `none` disables), parsing ip:port and t.me/socks links; candidates tested vs target like list candidates. Curl fallback for list fetching.
+- 313 tests.
+
 ## v4.6.2
 - **Animation/preview comparison fix**: compared live sheltertm preview vs original asset-by-asset (HTML, landing/scene/emblem/chunks, config, globe/spine/gameplay media all present). Real breakages found: asset URLs inside `<script type="application/json">` / `ld+json` blocks were rewritten to JS expressions, making the JSON invalid for config parsers; and `"/chat/widget.js?v=" + V` lost its `?v=` query, concatenating the version onto the filename (404). JSON blocks now get plain relative strings, queries are preserved.
 - 310 tests.
