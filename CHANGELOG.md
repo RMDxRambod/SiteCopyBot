@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.5.7
+- **Finalize progress phases**: after the file tail exhausted, the progress message froze at the files phase while link-rewriting, cleanup, image optimizing, zipping, preview copying and result delivery ran silently for minutes. Now each phase edits the same message with a real percent grounded in counted files/bytes (zip and preview by bytes + files, rewrite/cleanup/optimize by files, download-link copy by bytes; direct Telegram send shows phase + size with no invented %). A heartbeat re-edits at least every 10s even when no counter moves, and `_status.json` carries the same phase + `finalize_done/total/percent`.
+- 286 tests.
+
 ## v4.5.6
 - **Root tail-stall fix**: live twice a copy froze at ~5049 files with 6 left, timer rising, counter frozen forever. Cause: any non-permanent error (403 via a free proxy, SSL failure, slow-drip) requeued unlimited with no per-file ledger, no route tracking and no finish condition, so deterministically-failing files looped forever, unlisted. Now tail mode (few files left or 45s no progress) runs all remaining files in parallel on fresh connections, rotates the route after 30s without progress, and ledgers each file's attempts + distinct routes + last error; after exhausting distinct routes (≥4 routes and ≥8 attempts, or 16 attempts on a single route) the file is listed as failed and the copy finishes — `/resume` requeues exactly those files with a fresh ledger. Not a time cap: slow-but-progressing files are never dropped.
 - **Tail visibility**: progress message and `_status.json` name the remaining host/file with attempts, route count and last error instead of a frozen counter.

@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.5.6"
+VERSION = "4.5.7"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2739,7 +2739,10 @@ class CopyStatus:
                 self.data["phase"] = phase
             self.data.update(fields)
             counts = (self.data["pages_done"], self.data["pages_remaining"],
-                      self.data["files_done"], self.data["files_remaining"])
+                      self.data["files_done"], self.data["files_remaining"],
+                      self.data.get("phase"), self.data.get("finalize_done"),
+                      self.data.get("finalize_total"),
+                      self.data.get("finalize_bytes_done"))
             if counts != self._last_counts:
                 self._last_counts = counts
                 self._last_progress_at = now
@@ -2761,6 +2764,120 @@ class CopyStatus:
                 os.replace(tmp, self.path)
             except Exception:
                 pass  # monitoring must never break a copy
+
+
+_FINALIZE_LABELS_FA = {
+    "rewrite": "🔗 مرحله بازنویسی لینک‌ها",
+    "cleanup": "🧹 مرحله تمیزکاری فایل‌های بلااستفاده",
+    "optimize": "🖼 مرحله سبک‌کردن عکس‌ها",
+    "zip": "🗜 مرحله زیپ‌کردن",
+    "preview": "👀 مرحله ساختن پیش‌نمایش",
+    "upload": "📤 مرحله آماده‌کردن لینک دانلود",
+    "sending": "📨 مرحله فرستادن نتیجه",
+}
+
+
+def format_finalize_fa(phase: str, done: int, total: int, elapsed: str,
+                       url: str, done_bytes: int | None = None,
+                       total_bytes: int | None = None) -> str:
+    """v4.5.7: finalize progress with a REAL percent — counted files,
+    or counted bytes when byte totals are known. Never invented:
+    phases with no countable total (direct Telegram send) show no %."""
+    label = _FINALIZE_LABELS_FA.get(phase, "⏳ مرحله نهایی")
+    if total_bytes:
+        pct = min(100, (done_bytes or 0) * 100 // total_bytes)
+        detail = (f"{done} از {total} فایل، "
+                  f"{human_size(done_bytes or 0)} از {human_size(total_bytes)} "
+                  f"({pct}٪)")
+    elif total:
+        pct = min(100, done * 100 // total)
+        detail = f"{done} از {total} فایل ({pct}٪)"
+    elif phase == "sending" and total_bytes == 0 and done_bytes:
+        detail = f"زیپ {human_size(done_bytes)} در حال ارساله"
+    else:
+        detail = "در حال انجام…"
+    return f"{label}: {detail} ⏳ ({elapsed})\n{url}"
+
+
+class FinalizeReporter:
+    """Edits the progress message through finalize phases (v4.5.7).
+
+    Live bug: after the file tail exhausted, the message froze at the
+    files phase while rewrite/zip/preview ran for minutes — user:
+    «اگه داره زیپ می‌کنه بنویسه اره زیپ می‌کنه و چند درصد رفته».
+    Updates are throttled to 3s, but a heartbeat thread re-edits at
+    least every `interval` seconds (default 10) even when no counter
+    moved, and mirrors the phase into _status.json. Inactive until
+    the first finalize update, so it never clobbers download phases.
+    """
+
+    def __init__(self, edit, url: str, elapsed, interval: float = 10.0):
+        self._edit = edit
+        self._url = url
+        self._elapsed = elapsed
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._state = None          # (phase, done, total, db, tb)
+        self._last_edit = 0.0
+        self._status = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def set_status(self, status) -> None:
+        with self._lock:
+            self._status = status
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._heartbeat, daemon=True,
+                name="sitecopy-finalize-heartbeat")
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(self._interval):
+            with self._lock:
+                active = self._state is not None
+            if active:
+                self._render(force=True)
+
+    def update(self, phase, done, total, done_bytes=None, total_bytes=None,
+               force=False) -> None:
+        with self._lock:
+            phase_changed = not self._state or self._state[0] != phase
+            self._state = (phase, done, total, done_bytes, total_bytes)
+        self._render(force=force or phase_changed)
+
+    def _render(self, force=False) -> None:
+        with self._lock:
+            if self._state is None:
+                return
+            now = time.time()
+            if not force and now - self._last_edit < 3.0:
+                return
+            self._last_edit = now
+            phase, done, total, db, tb = self._state
+            status = self._status
+        if status is not None:
+            pct = None
+            if tb:
+                pct = min(100, (db or 0) * 100 // tb)
+            elif total:
+                pct = min(100, done * 100 // total)
+            status.update(phase=phase, finalize_done=done,
+                          finalize_total=total,
+                          finalize_bytes_done=db or 0,
+                          finalize_bytes_total=tb or 0,
+                          finalize_percent=pct, force=True)
+        try:
+            self._edit(format_finalize_fa(phase, done, total,
+                                          self._elapsed(), self._url,
+                                          db, tb))
+        except Exception:
+            pass  # progress display must never break finalize
 
 
 class CopyCancelled(Exception):
@@ -3440,34 +3557,43 @@ class AssetDownloader:
                 self.queue.append(url)
         self._report_progress(force=True)
 
-    def finalize_js(self) -> None:
+    def _finalize_files(self, items, one, progress=None, offset=0,
+                        total=None) -> None:
+        total = len(items) if total is None else total
+        done = [offset]
+        lock = threading.Lock()
+        def wrapped(item):
+            one(item)
+            if progress:
+                with lock:
+                    done[0] += 1
+                    progress("rewrite", done[0], total)
+        if progress:
+            progress("rewrite", offset, total, force=True)
+        if len(items) > 8:
+            with ThreadPoolExecutor(max_workers=16,
+                                    thread_name_prefix="sitecopy-fin") as pool:
+                list(pool.map(wrapped, items))
+        else:
+            for item in items:
+                wrapped(item)
+
+    def finalize_js(self, progress=None, offset=0, total=None) -> None:
         # v4.4.3: parallel rewrite (mapping is read-only here).
         def one(item):
             js_url, local, js_text = item
             rewritten = rewrite_js_text(js_text, js_url, self.mapping)
             if rewritten != js_text:
                 (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
-        if len(self.js_files) > 8:
-            with ThreadPoolExecutor(max_workers=16,
-                                    thread_name_prefix="sitecopy-fin") as pool:
-                list(pool.map(one, self.js_files))
-        else:
-            for item in self.js_files:
-                one(item)
+        self._finalize_files(self.js_files, one, progress, offset, total)
 
-    def finalize_css(self) -> None:
+    def finalize_css(self, progress=None, offset=0, total=None) -> None:
         def one(item):
             css_url, local, css_text = item
             from_dir = posixpath.dirname(local)
             rewritten = rewrite_css(css_text, css_url, self.mapping, from_dir)
             (self.dest_dir / local).write_text(rewritten, encoding="utf-8")
-        if len(self.css_files) > 8:
-            with ThreadPoolExecutor(max_workers=16,
-                                    thread_name_prefix="sitecopy-fin") as pool:
-                list(pool.map(one, self.css_files))
-        else:
-            for item in self.css_files:
-                one(item)
+        self._finalize_files(self.css_files, one, progress, offset, total)
 
 
 
@@ -3669,7 +3795,7 @@ def mirror_site(
     allow_auto_proxy: bool = True,
     checkpoint_dir: Path | None = None, cancel_event=None,
     resume_state: dict | None = None, partial: bool = False,
-    job_meta: dict | None = None,
+    job_meta: dict | None = None, finalize_progress=None,
 ) -> MirrorResult:
     """Download one page + its referenced assets into dest_dir."""
     fetch = fetcher or fetch_url
@@ -3745,14 +3871,27 @@ def mirror_site(
         failures.append(
             f"{file_cap_skipped} فایل به‌خاطر سقف تعداد فایل ({config.max_files}) دانلود نشد."
         )
-    downloader.finalize_css()
-    downloader.finalize_js()
+    def _fin(phase, done, total, done_bytes=None, total_bytes=None,
+             force=False):
+        status.update(phase=phase, finalize_done=done, finalize_total=total,
+                      finalize_bytes_done=done_bytes or 0,
+                      finalize_bytes_total=total_bytes or 0,
+                      finalize_percent=(min(100, done * 100 // total)
+                                        if total else None), force=force)
+        if finalize_progress:
+            finalize_progress(phase, done, total, done_bytes, total_bytes,
+                              force=force)
+    _rewrite_total = len(downloader.css_files) + len(downloader.js_files) + 1
+    downloader.finalize_css(progress=_fin, offset=0, total=_rewrite_total)
+    downloader.finalize_js(progress=_fin, offset=len(downloader.css_files),
+                           total=_rewrite_total)
     (dest_dir / "index.html").write_text(
         rewrite_html(html_text, final_url, downloader.mapping), encoding="utf-8"
     )
     # Spool is checkpoint scaffolding, never part of the deliverable.
+    _fin("rewrite", _rewrite_total, _rewrite_total, force=True)
     shutil.rmtree(spool_dir, ignore_errors=True)
-    stats = postprocess_mirror(dest_dir, options)
+    stats = postprocess_mirror(dest_dir, options, progress=_fin)
     stats["junk_removed"] = junk_removed
     stats["deduped"] = downloader.deduped
     stats["skipped"] = {"cap": file_cap_skipped, "page_cap": 0,
@@ -3858,7 +3997,7 @@ def mirror_site_multi(
     allow_auto_proxy: bool = True,
     checkpoint_dir: Path | None = None, cancel_event=None,
     resume_state: dict | None = None, partial: bool = False,
-    job_meta: dict | None = None,
+    job_meta: dict | None = None, finalize_progress=None,
 ) -> MirrorResult:
     """Copy a whole site exhaustively: BFS over internal links including
     subdomains of the same registrable domain, sitemaps (incl. robots.txt
@@ -4218,8 +4357,24 @@ def mirror_site_multi(
         skipped["cap"] += file_cap_skipped
     if downloader.disk_stopped:
         skipped["disk"] = len(downloader.queue)
-    downloader.finalize_css()
-    downloader.finalize_js()
+    def _fin(phase, done, total, done_bytes=None, total_bytes=None,
+             force=False):
+        status.update(phase=phase, finalize_done=done, finalize_total=total,
+                      finalize_bytes_done=done_bytes or 0,
+                      finalize_bytes_total=total_bytes or 0,
+                      finalize_percent=(min(100, done * 100 // total)
+                                        if total else None), force=force)
+        if finalize_progress:
+            finalize_progress(phase, done, total, done_bytes, total_bytes,
+                              force=force)
+    _rewrite_total = (len(downloader.css_files) + len(downloader.js_files)
+                      + len(page_html))
+    downloader.finalize_css(progress=_fin, offset=0, total=_rewrite_total)
+    downloader.finalize_js(progress=_fin, offset=len(downloader.css_files),
+                           total=_rewrite_total)
+    _page_offset = len(downloader.css_files) + len(downloader.js_files)
+    _page_done = [_page_offset]
+    _page_lock = threading.Lock()
 
     def _rewrite_page(item) -> None:
         url, local, spool = item
@@ -4231,7 +4386,11 @@ def mirror_site_multi(
         target = dest_dir / local
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(rewritten, encoding="utf-8")
+        with _page_lock:
+            _page_done[0] += 1
+            _fin("rewrite", _page_done[0], _rewrite_total)
 
+    _fin("rewrite", _page_offset, _rewrite_total, force=True)
     if len(page_html) > 8:
         with ThreadPoolExecutor(max_workers=16,
                                 thread_name_prefix="sitecopy-rw") as pool:
@@ -4241,7 +4400,7 @@ def mirror_site_multi(
             _rewrite_page(item)
     shutil.rmtree(spool_dir, ignore_errors=True)
 
-    stats = postprocess_mirror(dest_dir, options)
+    stats = postprocess_mirror(dest_dir, options, progress=_fin)
     stats["junk_removed"] = junk_removed[0]
     stats["deduped"] = downloader.deduped
     stats["host_pages"] = dict(host_pages)
@@ -4299,17 +4458,29 @@ _ZIP_STORED_EXTS = {
 }
 
 
-def make_zip(src_dir: Path, zip_path: Path) -> Path:
+def make_zip(src_dir: Path, zip_path: Path, progress=None) -> Path:
+    files = [(path, path.stat().st_size)
+             for path in sorted(src_dir.rglob("*"))
+             if path.is_file() and "_pages_tmp" not in
+             path.relative_to(src_dir).parts]
+    total_bytes = sum(size for _, size in files)
+    done_bytes = 0
+    if progress:
+        progress("zip", 0, len(files), 0, total_bytes, force=True)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
                          compresslevel=1) as archive:
-        for path in sorted(src_dir.rglob("*")):
-            if path.is_file() and "_pages_tmp" not in \
-                    path.relative_to(src_dir).parts:
-                method = (zipfile.ZIP_STORED
-                          if path.suffix.lower() in _ZIP_STORED_EXTS
-                          else zipfile.ZIP_DEFLATED)
-                archive.write(path, path.relative_to(src_dir).as_posix(),
-                              compress_type=method)
+        for idx, (path, size) in enumerate(files, 1):
+            method = (zipfile.ZIP_STORED
+                      if path.suffix.lower() in _ZIP_STORED_EXTS
+                      else zipfile.ZIP_DEFLATED)
+            archive.write(path, path.relative_to(src_dir).as_posix(),
+                          compress_type=method)
+            done_bytes += size
+            if progress:
+                progress("zip", idx, len(files), done_bytes, total_bytes)
+    if progress:
+        progress("zip", len(files), len(files), total_bytes, total_bytes,
+                 force=True)
     return zip_path
 
 
@@ -4328,7 +4499,8 @@ document.addEventListener('submit', function (e) {
 """
 
 
-def _copy_tree_parallel(src: Path, dest: Path, workers: int = 16) -> None:
+def _copy_tree_parallel(src: Path, dest: Path, workers: int = 16,
+                        progress=None, phase: str = "preview") -> None:
     """copytree with parallel file copies (thousands of small files on a
     shared host copy far faster 16-at-a-time). Falls back to copytree if
     symlinks are present, preserving its semantics there."""
@@ -4345,20 +4517,35 @@ def _copy_tree_parallel(src: Path, dest: Path, workers: int = 16) -> None:
         elif path.is_file():
             files.append(path)
     dest.mkdir(parents=True, exist_ok=True)
+    sizes = {path: path.stat().st_size for path in files}
+    total_bytes = sum(sizes.values())
+    done = [0, 0]
+    lock = threading.Lock()
+    def _tick(path: Path) -> None:
+        if progress:
+            with lock:
+                done[0] += 1
+                done[1] += sizes[path]
+                progress(phase, done[0], len(files), done[1], total_bytes)
+    if progress:
+        progress(phase, 0, len(files), 0, total_bytes, force=True)
     if len(files) <= 32:
         for path in files:
             shutil.copy2(path, dest / path.relative_to(src))
+            _tick(path)
         return
     def one(path: Path) -> None:
         target = dest / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+        _tick(path)
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix="sitecopy-copy") as pool:
         list(pool.map(one, files))
 
 
-def create_preview(mirror_dir: Path, config: Config) -> tuple[str, str]:
+def create_preview(mirror_dir: Path, config: Config,
+                   progress=None) -> tuple[str, str]:
     config.preview_dir.mkdir(parents=True, exist_ok=True)
     # Preview copies the whole mirror again: need its size + reserve free.
     ensure_disk_space(config.preview_dir, config,
@@ -4366,7 +4553,7 @@ def create_preview(mirror_dir: Path, config: Config) -> tuple[str, str]:
                       what="ساختن پیش‌نمایش (کپی دوم کل سایت)")
     token = secrets.token_urlsafe(12).replace("-", "_")
     dest = config.preview_dir / token
-    _copy_tree_parallel(mirror_dir, dest)
+    _copy_tree_parallel(mirror_dir, dest, progress=progress)
     index = dest / "index.html"
     if index.exists():
         text = index.read_text(encoding="utf-8", errors="ignore")
@@ -6514,7 +6701,8 @@ def perform_login(login_url: str, username: str, password: str) -> LoginResult:
 
 # --- cleaner output -----------------------------------------------------------
 
-def optimize_images(dest_dir: Path, max_dim: int = 1920, quality: int = 82) -> dict:
+def optimize_images(dest_dir: Path, max_dim: int = 1920, quality: int = 82,
+                    progress=None) -> dict:
     """Resize/recompress big images when Pillow exists; graceful skip."""
     stats = {"optimized": 0, "saved_bytes": 0, "pillow": False}
     try:
@@ -6522,9 +6710,14 @@ def optimize_images(dest_dir: Path, max_dim: int = 1920, quality: int = 82) -> d
     except Exception:
         return stats
     stats["pillow"] = True
-    for path in sorted(dest_dir.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
-            continue
+    candidates = [q for q in sorted(dest_dir.rglob("*"))
+                  if q.is_file() and q.suffix.lower() in
+                  (".jpg", ".jpeg", ".png", ".webp")]
+    if progress:
+        progress("optimize", 0, len(candidates), force=True)
+    for _idx, path in enumerate(candidates, 1):
+        if progress:
+            progress("optimize", _idx, len(candidates))
         original_size = path.stat().st_size
         if original_size < 50 * 1024:
             continue
@@ -6557,18 +6750,24 @@ _TEXT_EXTS = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".webmanifest",
 _KEEP_EXTS = {".html", ".htm", ".txt", ".ico"}
 
 
-def cleanup_unused_assets(dest_dir: Path) -> dict:
+def cleanup_unused_assets(dest_dir: Path, progress=None) -> dict:
     """Delete asset files no copied text file references (by path or name)."""
     stats = {"removed": 0, "saved_bytes": 0}
     files = [p for p in dest_dir.rglob("*") if p.is_file()]
+    if progress:
+        progress("cleanup", 0, len(files) * 2, force=True)
     corpus: dict[Path, str] = {}
-    for path in files:
+    for _idx, path in enumerate(files, 1):
+        if progress:
+            progress("cleanup", _idx, len(files) * 2)
         if path.suffix.lower() in _TEXT_EXTS:
             try:
                 corpus[path] = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 corpus[path] = ""
-    for path in files:
+    for _idx, path in enumerate(files, 1):
+        if progress:
+            progress("cleanup", len(files) + _idx, len(files) * 2)
         if path.suffix.lower() in _KEEP_EXTS:
             continue
         rel = path.relative_to(dest_dir).as_posix()
@@ -6583,12 +6782,13 @@ def cleanup_unused_assets(dest_dir: Path) -> dict:
     return stats
 
 
-def postprocess_mirror(dest_dir: Path, options: CopyOptions) -> dict:
+def postprocess_mirror(dest_dir: Path, options: CopyOptions,
+                       progress=None) -> dict:
     stats: dict = {}
     if options.cleanup_unused:
-        stats["unused"] = cleanup_unused_assets(dest_dir)
+        stats["unused"] = cleanup_unused_assets(dest_dir, progress=progress)
     if options.optimize_images:
-        stats["images"] = optimize_images(dest_dir)
+        stats["images"] = optimize_images(dest_dir, progress=progress)
     return stats
 
 
@@ -7007,12 +7207,29 @@ def export_react_project(site_dir: Path, out_dir: Path, project_name: str = "sit
 TELEGRAM_DIRECT_LIMIT = 20 * 1024 * 1024
 
 
-def create_download_link(zip_path: Path, config: Config) -> tuple[str, str]:
+def create_download_link(zip_path: Path, config: Config,
+                         progress=None) -> tuple[str, str]:
     config.preview_dir.mkdir(parents=True, exist_ok=True)
     token = "dl-" + secrets.token_urlsafe(12).replace("-", "_")
     dest = config.preview_dir / token
     dest.mkdir(parents=True)
-    shutil.copy2(zip_path, dest / zip_path.name)
+    total = zip_path.stat().st_size
+    done = 0
+    if progress:
+        progress("upload", 0, 1, 0, total, force=True)
+    with open(zip_path, "rb") as src_f, \
+            open(dest / zip_path.name, "wb") as dst_f:
+        while True:
+            chunk = src_f.read(1024 * 1024)
+            if not chunk:
+                break
+            dst_f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress("upload", 0, 1, done, total)
+    shutil.copystat(zip_path, dest / zip_path.name)
+    if progress:
+        progress("upload", 1, 1, total, total, force=True)
     (dest / ".htaccess").write_text(
         "Options -ExecCGI\n<FilesMatch \"\\.(php|phtml|asp|aspx|jsp|cgi|pl|py|sh)$\">\n"
         "  Require all denied\n</FilesMatch>\n", encoding="utf-8")
@@ -8171,13 +8388,21 @@ class TelegramBot:
             self._release(user_id)
 
     def _deliver_zip(self, chat_id: int, zip_path: Path, summary: str,
-                     markup: dict | None = None) -> None:
+                     markup: dict | None = None, progress=None) -> None:
         """Send zip directly, or via expiring download link when >20MB."""
-        if zip_path.stat().st_size <= TELEGRAM_DIRECT_LIMIT:
+        size = zip_path.stat().st_size
+        if size <= TELEGRAM_DIRECT_LIMIT:
+            if progress:
+                # No countable upload progress from Telegram: show the
+                # phase + size, heartbeat keeps elapsed moving, no %.
+                progress("sending", 0, 0, size, 0, force=True)
             self.send_document(chat_id, zip_path, summary)
+            if progress:
+                progress("sending", 1, 1, size, size, force=True)
         else:
             try:
-                _, url = create_download_link(zip_path, self.config)
+                _, url = create_download_link(zip_path, self.config,
+                                              progress=progress)
                 hours = self.config.download_ttl_hours
                 self.send_message(
                     chat_id,
@@ -8310,6 +8535,7 @@ class TelegramBot:
         self._active_jobs[user_id] = job_id
         site_dir = job_dir / "site"
         acquired = not scheduled  # scheduled runs bypass the per-user lock
+        finalize_reporter = None
         try:
             progress_msg = self.send_message(chat_id, f"شروع کپی…\n{url}")
             progress_id = progress_msg.get("message_id")
@@ -8373,6 +8599,12 @@ class TelegramBot:
                         f"{info['queued']} صفحه تو صف مونده. ⏳\n{url}",
                     )
 
+            def _finalize_edit(text: str) -> None:
+                if progress_id:
+                    self.edit_message(chat_id, progress_id, text)
+            finalize_reporter = FinalizeReporter(_finalize_edit, url, _elapsed)
+            finalize_reporter.start()
+
             cookies = load_cookies(self.cookie_store, user_id)
             fetcher = make_cookie_fetcher(cookies)
             head_fetcher = make_cookie_head_fetcher(cookies)
@@ -8426,6 +8658,7 @@ class TelegramBot:
                     checkpoint_dir=job_dir, cancel_event=cancel_event,
                     resume_state=resume_state, partial=partial,
                     job_meta={"user_id": user_id, "job_id": job_id},
+                    finalize_progress=finalize_reporter.update,
                 )
             else:
                 result = mirror_site(
@@ -8440,16 +8673,21 @@ class TelegramBot:
                     checkpoint_dir=job_dir, cancel_event=cancel_event,
                     resume_state=resume_state, partial=partial,
                     job_meta={"user_id": user_id, "job_id": job_id},
+                    finalize_progress=finalize_reporter.update,
                 )
 
             host = urllib.parse.urlparse(result.final_url).hostname or "site"
             zip_name = re.sub(r"[^A-Za-z0-9._-]+", "-", host) + "-copy.zip"
-            zip_path = make_zip(site_dir, job_dir / zip_name)
+            finalize_reporter.set_status(CopyStatus(self.config, host))
+            zip_path = make_zip(site_dir, job_dir / zip_name,
+                                progress=finalize_reporter.update)
 
             preview_url = ""
             preview_error = ""
             try:
-                _, preview_url = create_preview(site_dir, self.config)
+                _, preview_url = create_preview(
+                    site_dir, self.config,
+                    progress=finalize_reporter.update)
             except Exception as exc:
                 print(f"[preview] {exc}", file=sys.stderr)
                 preview_error = str(exc)
@@ -8538,7 +8776,8 @@ class TelegramBot:
                 {"text": "⚛️ خروجی پروژه React", "callback_data": f"export:react:{job_id}"},
             ])
             markup = {"inline_keyboard": buttons} if buttons else None
-            self._deliver_zip(chat_id, zip_path, summary, markup)
+            self._deliver_zip(chat_id, zip_path, summary, markup,
+                              progress=finalize_reporter.update)
 
             history_add(self.history_store, user_id, {
                 "id": secrets.token_hex(6),
@@ -8552,6 +8791,7 @@ class TelegramBot:
             })
 
             self._send_screenshots(chat_id, job_dir, result.final_url, preview_url)
+            finalize_reporter.stop()
             if progress_id:
                 self.edit_message(chat_id, progress_id, "کپی تموم شد ✅ نتیجه رو پایین فرستادم.")
         except PreflightError as exc:
@@ -8598,6 +8838,8 @@ class TelegramBot:
             if not kept:
                 shutil.rmtree(job_dir, ignore_errors=True)
         finally:
+            if finalize_reporter is not None:
+                finalize_reporter.stop()
             # Successful jobs stay on disk until JOB_TTL_HOURS so the FTP
             # upload button keeps working; the cleanup loop removes them.
             self._cancel_events.pop(user_id, None)
