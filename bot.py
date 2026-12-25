@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.6.1"
+VERSION = "4.6.2"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -2370,7 +2370,7 @@ _JS_BASE_EXPR = '(typeof window!=="undefined"&&window.__SITECOPY_BASE__||"./")'
 
 
 def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str],
-                    local_dir: str = "") -> str:
+                    local_dir: str = "", json_mode: bool = False) -> str:
     """Point asset string literals in JS at the copied local files.
 
     JS resolves relative URLs against the PAGE, not the script file, and a
@@ -2413,7 +2413,18 @@ def rewrite_js_text(js_text: str, js_url: str, mapping: dict[str, str],
                     if not rel.startswith("."):
                         rel = "./" + rel
                     return json.dumps(rel)
-                return f'({_JS_BASE_EXPR}+{json.dumps(target)})'
+                # Preserve a trailing query ("/chat/widget.js?v=" + V):
+                # dropping it concatenated the version onto the filename
+                # (widget-abc.js2ee52) and the script 404'd (v4.6.2).
+                query = ref.split("?", 1)[1] if "?" in ref else ""
+                if json_mode:
+                    # Inside <script type="application/json"/ld+json> a JS
+                    # expression is invalid JSON and breaks config parsers;
+                    # emit a plain relative string instead (v4.6.2).
+                    rel = (posixpath.relpath(target, local_dir)
+                           if local_dir else target)
+                    return json.dumps(rel + (("?" + query) if query else ""))
+                return f'({_JS_BASE_EXPR}+{json.dumps(target + (("?" + query) if query else ""))})'
         return match.group(0)
 
     return _JS_STRING_RE.sub(repl, js_text)
@@ -2562,10 +2573,15 @@ def rewrite_html(html_text: str, base_url: str, mapping: dict[str, str],
         return _DATA_ATTR_RE.sub(replace_data, tag_text)
 
     html_text = _ANY_TAG_RE.sub(replace_data_tag, html_text)
-    html_text = _INLINE_SCRIPT_RE.sub(
-        lambda m: m.group(1) + rewrite_js_text(m.group(2), base_url, mapping, local_dir=from_dir) + m.group(3),
-        html_text,
-    )
+    def _inline(m: re.Match) -> str:
+        is_json = bool(re.search(
+            r'type\s*=\s*["\'](?:application/(?:ld\+)?json|importmap)',
+            m.group(1), re.IGNORECASE))
+        return (m.group(1)
+                + rewrite_js_text(m.group(2), base_url, mapping,
+                                  local_dir=from_dir, json_mode=is_json)
+                + m.group(3))
+    html_text = _INLINE_SCRIPT_RE.sub(_inline, html_text)
     depth = from_dir.count("/") + 1 if from_dir else 0
     base_prefix = "../" * depth if depth else "./"
     _origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base_url))

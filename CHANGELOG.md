@@ -1,5 +1,9 @@
 # Changelog
 
+## v4.6.2
+- **Animation/preview comparison fix**: compared live sheltertm preview vs original asset-by-asset (HTML, landing/scene/emblem/chunks, config, globe/spine/gameplay media all present). Real breakages found: asset URLs inside `<script type="application/json">` / `ld+json` blocks were rewritten to JS expressions, making the JSON invalid for config parsers; and `"/chat/widget.js?v=" + V` lost its `?v=` query, concatenating the version onto the filename (404). JSON blocks now get plain relative strings, queries are preserved.
+- 310 tests.
+
 ## v4.6.1
 - **Mid-copy proxy rotation**: `/proxy rotate` and a «🔄 عوض کن پروکسی رو» button on the progress message force-rotate the auto free proxy immediately (single-flight, pooled connections dropped, progress message updated); 5 proxy timeouts within 60s auto-rotate without waiting for the stall watchdog.
 - **Your own proxy in-bot**: `/proxy set` (admin-only) prompts for socks5/socks4/http URL, tests it, stores it host-side in `data/manual_proxy.txt` (0600, password masked, never echoed/logged; user told to delete the message if it contained a password), `/proxy clear` removes it. Manual proxy takes priority immediately, even mid-copy.
