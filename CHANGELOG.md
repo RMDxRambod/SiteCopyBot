@@ -1,5 +1,10 @@
 # Changelog
 
+## v4.6.1
+- **Mid-copy proxy rotation**: `/proxy rotate` and a «🔄 عوض کن پروکسی رو» button on the progress message force-rotate the auto free proxy immediately (single-flight, pooled connections dropped, progress message updated); 5 proxy timeouts within 60s auto-rotate without waiting for the stall watchdog.
+- **Your own proxy in-bot**: `/proxy set` (admin-only) prompts for socks5/socks4/http URL, tests it, stores it host-side in `data/manual_proxy.txt` (0600, password masked, never echoed/logged; user told to delete the message if it contained a password), `/proxy clear` removes it. Manual proxy takes priority immediately, even mid-copy.
+- 306 tests.
+
 ## v4.6.0
 - **Bulk stall root fix**: live 5045 files done, 573 left, counter frozen — tail mode exited above 64 remaining, so route-exhaustion never fired for a large failing bulk (API/query variants + external media retrying forever). Ledger exhaustion now applies in bulk too; external non-site media is lower priority with a shorter ledger, site-domain files keep the full ledger and are listed + resumable, never dropped silently.
 - **API/query dedupe**: variants differing only by volatile params, order, fragment, host case or default port are one asset.

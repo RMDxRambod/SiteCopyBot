@@ -72,7 +72,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VERSION = "4.6.0"
+VERSION = "4.6.1"
 USER_AGENT = f"SiteCopyBot/{VERSION} (+static page mirror for site migration)"
 
 DANGEROUS_EXTS = {
@@ -610,6 +610,12 @@ _AUTO_PROXY_PROGRESS = contextvars.ContextVar(
 # attempt (fetch_url x3 + initial retry would each re-search ~60s).
 _AUTO_PROXY_NEGATIVE: dict[str, float] = {}
 _AUTO_PROXY_NEGATIVE_TTL = 120.0
+_PROXY_ROTATE_LOCK = threading.Lock()  # single-flight manual/auto rotate (v4.6.1)
+_PROXY_TIMEOUT_WINDOW_SEC = 60.0
+_PROXY_TIMEOUT_ROTATE_N = 5
+_PROXY_TIMEOUTS: list[tuple[float, tuple]] = []  # (when, identity)
+_PROXY_TIMEOUT_LOCK = threading.Lock()
+_MANUAL_PROXY_FILE = BASE_DIR / "data" / "manual_proxy.txt"
 
 # User-supplied seed proxies (public free list) — tested first.
 _AUTO_PROXY_SEEDS = (
@@ -656,6 +662,10 @@ def set_proxy_url(raw: str) -> ProxyConfig | None:
     with _AUTO_PROXY_LOCK:
         _AUTO_PROXY_CURRENT = None
         _AUTO_PROXY_POOL = []
+    try:
+        _drop_all_conns()  # mid-copy switch: no stale pooled route
+    except Exception:
+        pass
     return _PROXY
 
 
@@ -663,6 +673,8 @@ def get_manual_proxy() -> ProxyConfig | None:
     global _PROXY, _PROXY_SET
     if not _PROXY_SET:
         _PROXY = parse_proxy_url(os.environ.get("PROXY_URL", ""))
+        if _PROXY is None:
+            _PROXY = load_manual_proxy_file()
         _PROXY_SET = True
         set_auto_proxy_mode(os.environ.get("AUTO_PROXY", ""))
     return _PROXY
@@ -701,7 +713,7 @@ def proxy_status_fa() -> str:
     if manual is not None:
         return (f"🧦 پراکسی دستی: روشنه ✅\n{manual.masked}\n"
                 "همه دانلودهای سایت از این مسیر می‌رن (تلگرام نه). "
-                "تغییرش فقط از .env روی هاست + ری‌استارت.")
+                "عوض‌کردن: /proxy set | پاک‌کردن: /proxy clear")
     with _AUTO_PROXY_LOCK:
         current = _AUTO_PROXY_CURRENT
         pool = len(_AUTO_PROXY_POOL)
@@ -713,6 +725,8 @@ def proxy_status_fa() -> str:
                      "لیست‌های عمومی پروکسی SOCKS5/SOCKS4/HTTP سالم پیدا "
                      "می‌کنه و از اون مسیر کپی می‌زنه.")
     lines.append("با کوکی لاگین/رمز هیچ‌وقت از پروکسی رایگان رد نمی‌شه. "
+                 "چرخش وسط کپی: /proxy rotate یا دکمه «🔄 عوض کن پروکسی رو». "
+                 "پروکسی خودت: /proxy set | پاک‌کردن: /proxy clear. "
                  "تنظیم: AUTO_PROXY=1 همیشه، AUTO_PROXY=0 خاموش، "
                  "خالی = فقط هنگام بلاک.")
     return "\n".join(lines)
@@ -923,6 +937,126 @@ def clear_auto_proxy() -> None:
         _AUTO_PROXY_CURRENT = None
         _AUTO_PROXY_POOL = []
         _AUTO_PROXY_TARGET = ""
+
+
+def load_manual_proxy_file(path: Path | None = None) -> ProxyConfig | None:
+    """User-set manual proxy persisted host-side (0600), never logged."""
+    try:
+        raw = (path or _MANUAL_PROXY_FILE).read_text(
+            encoding="utf-8", errors="ignore").strip()
+        return parse_proxy_url(raw)
+    except Exception:
+        return None
+
+
+def save_manual_proxy(cfg: ProxyConfig | None,
+                      path: Path | None = None) -> None:
+    """Persist (or clear) the user-set manual proxy, 0600, atomic."""
+    target = path or _MANUAL_PROXY_FILE
+    if cfg is None:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    auth = ""
+    if cfg.username:
+        auth = urllib.parse.quote(cfg.username, safe="")
+        if cfg.password:
+            auth += ":" + urllib.parse.quote(cfg.password, safe="")
+        auth += "@"
+    url = f"{cfg.scheme}://{auth}{cfg.host}:{cfg.port}"
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent),
+                               prefix=".manual_proxy-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(url + "\n")
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def test_manual_proxy(cfg: ProxyConfig, target_host: str = "example.com",
+                      tester=None) -> float | None:
+    return (tester or _test_proxy_candidate)(cfg, target_host, 443)
+
+
+def force_rotate_auto_proxy(progress=None) -> tuple[bool, str]:
+    """User-triggered mid-copy rotation (v4.6.1), single-flight.
+
+    Returns (ok, Persian message). Manual proxy / off / no active auto
+    proxy are explained, never silently ignored."""
+    if get_manual_proxy() is not None:
+        return False, ("پراکسی دستی خودت فعاله؛ چرخش خودکار روش اثر نداره. "
+                       "با /proxy clear پاکش کن یا /proxy set یکی دیگه بده.")
+    if _AUTO_PROXY_MODE == "off":
+        return False, "پراکسی خودکار خاموشه (AUTO_PROXY=0)."
+    if not _PROXY_ROTATE_LOCK.acquire(blocking=False):
+        return False, "یه چرخش پروکسی همین الان در جریانه ⏳"
+    try:
+        with _AUTO_PROXY_LOCK:
+            current, target = _AUTO_PROXY_CURRENT, _AUTO_PROXY_TARGET
+        if current is None:
+            if target:
+                if progress:
+                    try: progress()
+                    except Exception: pass
+                found = activate_auto_proxy(target, progress=progress)
+                if found:
+                    _drop_all_conns()
+                    return True, f"پروکسی فعال شد ✅ {found.masked}"
+            return False, ("الان پروکسی خودکاری فعال نیست؛ اگه سایت بلاک "
+                           "کنه خودش پیدا می‌کنه.")
+        if progress:
+            try: progress()
+            except Exception: pass
+        new = rotate_auto_proxy(current.identity)
+        _drop_all_conns()
+        with _PROXY_TIMEOUT_LOCK:
+            _PROXY_TIMEOUTS.clear()
+        if new is not None and new.identity != current.identity:
+            return True, f"پروکسی عوض شد ✅\n{current.masked} ← {new.masked}"
+        return False, "پروکسی سالم دیگه‌ای پیدا نشد؛ همون قبلی موند."
+    finally:
+        _PROXY_ROTATE_LOCK.release()
+
+
+def note_proxy_timeout(identity) -> bool:
+    """5 timeouts/60s on the active auto proxy -> rotate now (v4.6.1).
+
+    Called from fetch error paths; single-flight via the rotate lock,
+    so a timeout wave causes exactly one rotation."""
+    if identity is None or get_manual_proxy() is not None:
+        return False
+    now = time.time()
+    with _PROXY_TIMEOUT_LOCK:
+        _PROXY_TIMEOUTS[:] = [(t, i) for t, i in _PROXY_TIMEOUTS
+                              if now - t < _PROXY_TIMEOUT_WINDOW_SEC]
+        _PROXY_TIMEOUTS.append((now, identity))
+        count = sum(1 for _t, i in _PROXY_TIMEOUTS if i == identity)
+    if count < _PROXY_TIMEOUT_ROTATE_N:
+        return False
+    if not _PROXY_ROTATE_LOCK.acquire(blocking=False):
+        return False
+    try:
+        with _AUTO_PROXY_LOCK:
+            current = _AUTO_PROXY_CURRENT
+        if current is None or current.identity != identity:
+            return False  # already rotated by someone else
+        new = rotate_auto_proxy(identity)
+        _drop_all_conns()
+        with _PROXY_TIMEOUT_LOCK:
+            _PROXY_TIMEOUTS.clear()
+        return bool(new is not None and new.identity != identity)
+    finally:
+        _PROXY_ROTATE_LOCK.release()
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -1685,6 +1819,9 @@ def fetch_url(url: str, max_bytes: int, cookie_header: str = "",
                 status = _transient_status(exc)
                 conn_err = ("اتصال به سایت نشد" in str(exc)
                             or _is_congestion(exc))
+                if _attempt_proxy is not None and (
+                        "timed out" in str(exc) or "Timeout" in str(exc)):
+                    note_proxy_timeout(_attempt_proxy.identity)
                 if status is None and not conn_err:
                     raise
                 if attempt == 2:
@@ -7652,13 +7789,21 @@ HELP_TEXT = (
     "/watches — لیست مانیتورها و لغو\n"
     "/schedule آدرس daily — بکاپ خودکار روزانه (weekly = هفتگی)\n"
     "/schedules — لیست بکاپ‌ها و لغو\n"
-    "/proxy — وضعیت پراکسی دانلود (تنظیمش فقط از .env روی هاست)\n"
+    "/proxy — وضعیت پراکسی | /proxy rotate — عوض‌کردن وسط کپی\n"
+    "/proxy set — پروکسی خودت (socks5/socks4/http) | /proxy clear — پاک‌کردن\n"
     "انتقال وردپرس: فایل بکاپ زیپ رو همین‌جا بفرست (تا حدود ۲۰ مگ).\n"
     "خروجی قالب وردپرس و پروژه React: دکمه‌هاش بعد هر کپی میان.\n\n"
     "/cancel — لغو کار در حال انجام | /menu — منوی اصلی | /help — همین راهنما\n\n"
     "⚠️ فقط بخش ظاهری سایت کپی می‌شه؛ کد سمت سرور و دیتابیس از بیرون "
     "دیده نمی‌شن. فقط سایت خودت یا سایتی که اجازه‌اش رو داری کپی کن."
 )
+
+
+def progress_markup() -> dict:
+    return {"inline_keyboard": [[
+        {"text": "🔄 عوض کن پروکسی رو", "callback_data": "proxy_rotate"},
+        {"text": "⏹ لغو کپی", "callback_data": "copy_cancel"},
+    ]]}
 
 
 def main_menu_markup() -> dict:
@@ -7876,6 +8021,10 @@ class TelegramBot:
             self._handle_login_step(chat_id, user_id, text)
             return
 
+        if waiting == "proxy_url" and text != "/cancel":
+            self._waiting.pop(user_id, None)
+            self._handle_proxy_set_value(chat_id, user_id, text)
+            return
         command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
         args = text[len(text.split()[0]):].strip() if command else ""
 
@@ -7895,7 +8044,7 @@ class TelegramBot:
             self._send_schedules(chat_id, user_id)
             return
         if command == "/proxy":
-            self.send_message(chat_id, proxy_status_fa(), main_menu_markup())
+            self._handle_proxy_command(chat_id, user_id, args)
             return
         if command == "/cookies":
             self._handle_cookies_command(chat_id, user_id, args)
@@ -7959,6 +8108,80 @@ class TelegramBot:
             return
         self.send_message(chat_id, HELP_TEXT, main_menu_markup())
 
+    def _handle_proxy_command(self, chat_id: int, user_id: int,
+                              args: str) -> None:
+        sub = (args or "").strip().split()[0].lower() if args.strip() else ""
+        rest = (args or "").strip()[len(sub):].strip()
+        if sub in ("rotate", "change", "عوض"):
+            self._rotate_proxy_ui(chat_id)
+        elif sub == "set":
+            if rest:
+                self._handle_proxy_set_value(chat_id, user_id, rest)
+            else:
+                self._waiting[user_id] = "proxy_url"
+                self.send_message(
+                    chat_id,
+                    "آدرس پروکسی خودت رو بفرست:\n"
+                    "socks5://user:pass@host:port\n"
+                    "socks4://host:port یا http://host:port\n"
+                    "⚠️ اگه رمز داره، بعد فرستادن پیامت رو پاک کن. "
+                    "رمز هیچ‌جا نمایش داده نمی‌شه. (لغو: /cancel)")
+        elif sub in ("clear", "off", "پاک"):
+            save_manual_proxy(None)
+            set_proxy_url(os.environ.get("PROXY_URL", ""))
+            self.send_message(chat_id, "پروکسی دستی پاک شد ✅\n"
+                              + proxy_status_fa(), main_menu_markup())
+        else:
+            self.send_message(chat_id, proxy_status_fa(), {"inline_keyboard": [[
+                {"text": "🔄 عوض کن پروکسی رو", "callback_data": "proxy_rotate"},
+                {"text": "🧦 پروکسی خودم", "callback_data": "proxy_set"},
+            ]]})
+
+    def _handle_proxy_set_value(self, chat_id: int, user_id: int,
+                                raw: str) -> None:
+        try:
+            cfg = parse_proxy_url(raw.strip())
+        except MirrorError as exc:
+            self.send_message(chat_id, f"نشد ❌ {exc}\n"
+                              "مثال: socks5://user:pass@1.2.3.4:1080")
+            return
+        if cfg is None:
+            self.send_message(chat_id, "آدرس پروکسی خالیه.")
+            return
+        self.send_message(chat_id, f"دارم تستش می‌کنم… ⏳ {cfg.masked}")
+        elapsed = test_manual_proxy(cfg)
+        if elapsed is None:
+            self.send_message(
+                chat_id,
+                f"نشد ❌ این پروکسی جواب نداد: {cfg.masked}\n"
+                "آدرس/رمز رو چک کن و دوباره /proxy set بزن. "
+                "اگه پیامت رمز داشت پاکش کن.")
+            return
+        save_manual_proxy(cfg)
+        # Manual takes priority immediately, even mid-copy.
+        global _PROXY, _PROXY_SET
+        _PROXY, _PROXY_SET = cfg, True
+        clear_auto_proxy()
+        try:
+            _drop_all_conns()
+        except Exception:
+            pass
+        self.send_message(
+            chat_id,
+            f"پروکسی خودت فعال شد ✅ {cfg.masked} "
+            f"(تست: {elapsed:.1f} ثانیه)\n"
+            "از همین لحظه دانلودها از این مسیر می‌رن، حتی وسط کپی.\n"
+            "⚠️ اگه پیامت رمز داشت، الان پاکش کن. "
+            "پاک‌کردن پروکسی: /proxy clear", main_menu_markup())
+
+    def _rotate_proxy_ui(self, chat_id: int) -> None:
+        def _progress():
+            self.send_message(chat_id, "🔎 دارم پروکسی سالم پیدا می‌کنم… ⏳")
+        threading.Thread(
+            target=lambda: self.send_message(
+                chat_id, force_rotate_auto_proxy(progress=_progress)[1]),
+            daemon=True).start()
+
     def _handle_callback(self, callback: dict) -> None:
         callback_id = callback.get("id")
         user_id = (callback.get("from") or {}).get("id")
@@ -7975,7 +8198,17 @@ class TelegramBot:
             self._deny(chat_id, user_id)
             return
 
-        if data == "menu:resume":
+        if data == "proxy_rotate":
+            self._rotate_proxy_ui(chat_id)
+        elif data == "proxy_set":
+            self._handle_proxy_command(chat_id, user_id, "set")
+        elif data == "copy_cancel":
+            event = self._cancel_events.get(user_id)
+            if event is not None:
+                event.set()
+                self.send_message(chat_id, "دارم متوقفش می‌کنم… ⏳ "
+                                  "فایل‌ها حفظ می‌شن؛ /resume ادامه‌ش می‌ده.")
+        elif data == "menu:resume":
             self._start_resume(chat_id, user_id)
         elif data.startswith("resume:"):
             self._start_resume(chat_id, user_id, data.split(":", 1)[1])
@@ -8856,7 +9089,7 @@ class TelegramBot:
         acquired = not scheduled  # scheduled runs bypass the per-user lock
         finalize_reporter = None
         try:
-            progress_msg = self.send_message(chat_id, f"شروع کپی…\n{url}")
+            progress_msg = self.send_message(chat_id, f"شروع کپی…\n{url}", progress_markup())
             progress_id = progress_msg.get("message_id")
             self.send_message(chat_id, format_host_status_fa(
                 disk_free_bytes(job_dir), self.config.disk_reserve_bytes))
@@ -8897,7 +9130,7 @@ class TelegramBot:
                                 line += f" — {item['last_error'][:80]}"
                             lines.append(line)
                         text += "\n⏳ مونده‌ها:\n" + "\n".join(lines)
-                    self.edit_message(chat_id, progress_id, text)
+                    self.edit_message(chat_id, progress_id, text, progress_markup())
 
             def preflight_progress(elapsed: float, checked: int,
                                    sampled: int) -> None:
@@ -8907,16 +9140,14 @@ class TelegramBot:
                     self.edit_message(
                         chat_id, progress_id,
                         f"🔎 مرحله برآورد حجم: {checked} از {sampled} فایل "
-                        f"بررسی شد. ⏳ ({_elapsed()})\n{url}",
-                    )
+                        f"بررسی شد. ⏳ ({_elapsed()})\n{url}", progress_markup())
 
             def connect_progress(attempt: int, delay: float) -> None:
                 if progress_id:
                     self.edit_message(
                         chat_id, progress_id,
                         f"⏳ سایت موقتاً وصل نمی‌شه، دوباره تلاش می‌کنم… "
-                        f"(تلاش {attempt}، حدود {int(delay)} ثانیه دیگه) ({_elapsed()})\n{url}",
-                    )
+                        f"(تلاش {attempt}، حدود {int(delay)} ثانیه دیگه) ({_elapsed()})\n{url}", progress_markup())
 
             def page_progress(info: dict) -> None:
                 if progress_id:
@@ -8924,8 +9155,7 @@ class TelegramBot:
                         chat_id, progress_id,
                         f"📄 مرحله صفحه‌ها: {info['pages']} صفحه از {info['hosts']} دامنه، "
                         f"{human_size(info['bytes'])} گرفته شد، "
-                        f"{info['queued']} صفحه تو صف مونده. ⏳\n{url}",
-                    )
+                        f"{info['queued']} صفحه تو صف مونده. ⏳\n{url}", progress_markup())
 
             def _finalize_edit(text: str) -> None:
                 if progress_id:
@@ -8946,8 +9176,7 @@ class TelegramBot:
                 if progress_id:
                     self.edit_message(
                         chat_id, progress_id,
-                        f"🔎 دارم پروکسی سالم پیدا می‌کنم… ⏳ ({_elapsed()})\n{url}",
-                    )
+                        f"🔎 دارم پروکسی سالم پیدا می‌کنم… ⏳ ({_elapsed()})\n{url}", progress_markup())
 
             # SPA rendering: forced with /copyjs, automatic for empty shells.
             html_override = None
